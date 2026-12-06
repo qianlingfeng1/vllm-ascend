@@ -666,6 +666,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         rows = self._gather(cache, block_table, block_size, logical, index_columns)
         if self.use_fp8_cache:
             rows = rows.view(torch.bfloat16)
+        # Flatten request-major rows before splitting key data from positions.
+        rows = rows.reshape(-1, rows.shape[-1])
         coords = rows[:, INDEX_DIM:].contiguous().view(torch.int64)
         return rows[:, :INDEX_DIM], coords[:, 0] if position_ndim == 1 else coords.T
 

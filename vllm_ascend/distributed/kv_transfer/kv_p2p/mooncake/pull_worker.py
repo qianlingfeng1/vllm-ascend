@@ -1579,6 +1579,10 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._recving_thread: MooncakePullRecvingThread | None = None
+        text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+        self._hy4_indexpool_requests: dict[str, ReqMeta] | None = (
+            {} if getattr(text_config, "model_type", None) == "hy_v4_flash" else None
+        )
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
@@ -1640,6 +1644,9 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
                     logger.debug("Mooncake virtual receive completed without transfer: %s", request_id)
                     self._recving_thread.add_not_transfer_request(request_id)
                     continue
+                pending = getattr(self, "_hy4_indexpool_requests", None)
+                if pending is not None:
+                    pending[request_id] = request_metadata
                 requests = request_groups.setdefault(request_metadata.remote_engine_id, {})
                 requests[request_id] = request_metadata
 
@@ -1648,11 +1655,23 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Return completed receives, including their failure status."""
-        return (
+        results = (
             self._recving_thread.get_and_clear_finished_requests()
             if self._recving_thread is not None
             else KVConnectorTransferResults()
         )
+        pending = getattr(self, "_hy4_indexpool_requests", None)
+        if not pending:
+            return results
+        finished = results.finished_recving or set()
+        failed = results.failed_recving or set()
+        for request_id in finished | failed:
+            request = pending.pop(request_id, None)
+            if request is not None and request_id in finished and request_id not in failed:
+                from vllm_ascend.models.hy_v4_flash.kv_postprocess import refresh_received_indexpool
+
+                refresh_received_indexpool(self.vllm_config, self.layer_name_to_group_index, request)
+        return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return local block IDs whose pull operations failed."""

@@ -1067,30 +1067,13 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         ratio = layer.indexer.ratio
         budget = layer.indexer.budget
         max_groups = layer.max_model_len // ratio
-        scores = (
-            None
-            if layer.decode_index_pages is not None
-            else torch.empty((batch_size, num_queries, max_groups), dtype=torch.float32, device=query.device)
-        )
-        for request in range(batch_size):
-            start = request * num_queries
-            stop = start + num_queries
-            table = meta.block_table[request]
-            _update_decode_pool(layer, cache, table, block_size, seq_lens[request], num_queries, positions.ndim)
-            if scores is not None:
-                write_pool_scores(
-                    index_query[start:stop],
-                    index_weight[start:stop],
-                    cache,
-                    table,
-                    logical[request],
-                    block_size,
-                    max_groups,
-                    ratio,
-                    budget,
-                    scores[request],
-                )
         if layer.decode_index_pages is not None:
+            logger.info_once(
+                "HYV4 Flash batches Decode IndexPool key encoding: requests=%d queries=%d", batch_size, num_queries
+            )
+            _update_decode_pool(
+                layer, cache, meta.block_table[:batch_size], block_size, seq_lens, num_queries, positions.ndim
+            )
             from .indexpool_ops import select_pages
 
             parts = []
@@ -1109,6 +1092,24 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
             logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
         else:
+            scores = torch.empty((batch_size, num_queries, max_groups), dtype=torch.float32, device=query.device)
+            for request in range(batch_size):
+                start = request * num_queries
+                stop = start + num_queries
+                table = meta.block_table[request]
+                _update_decode_pool(layer, cache, table, block_size, seq_lens[request], num_queries, positions.ndim)
+                write_pool_scores(
+                    index_query[start:stop],
+                    index_weight[start:stop],
+                    cache,
+                    table,
+                    logical[request],
+                    block_size,
+                    max_groups,
+                    ratio,
+                    budget,
+                    scores[request],
+                )
             batched_selected = select_pool_candidates(
                 scores.flatten(0, 1), logical.flatten(), max_groups, ratio, budget
             ).view(batch_size, num_queries, -1)
@@ -1252,11 +1253,22 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     end = seq_len // ratio
     # A width-q decode can close at most ceil(q / ratio) groups.
     width = ((num_queries + ratio - 1) // ratio) * ratio
-    history = first * ratio + torch.arange(width, device=seq_len.device)
-    history = history.masked_fill(history >= end * ratio, 0)
+    history = first[..., None] * ratio + torch.arange(width, device=seq_len.device)
+    history = history.masked_fill(history >= end[..., None] * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
-    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end)
+    if table.ndim == 1:
+        _write_decode_pool(layer, cache, table, keys, first, end, block_size)
+        return
+
+    # Preserve request order when physical pages are shared between requests.
+    keys = keys.reshape(table.shape[0], width // ratio, INDEX_DIM)
+    for request in range(table.shape[0]):
+        _write_decode_pool(layer, cache, table[request], keys[request], first[request], end[request], block_size)
+
+
+def _write_decode_pool(layer, cache, table, keys, first, end, block_size):
+    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, layer.indexer.ratio, write=True, end_group=end)
     if layer.decode_index_pages is not None:
         from .indexpool_ops import write_pages
 

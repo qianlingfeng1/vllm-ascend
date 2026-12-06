@@ -129,9 +129,9 @@ def first_ihc_post(hidden, embedding, post):
 logger = init_logger_ascend(__name__)
 
 # CANN 9.3 ReduceMean on contiguous FP32 width 12288 changes reduction
-# order with the number of outer rows. These tile sizes reproduce one row
-# bit for bit on 950DT. Any request count can be composed from them.
-_PRECISE_MEAN_TILE_ROWS = (126, 84, 63, 28, 18, 9, 6, 2, 1)
+# order with the number of outer rows. Keep six rows per reduction on 950DT,
+# padding tails so single requests and co-batched requests use the same shape.
+_PRECISE_MEAN_TILE_ROWS = (6,)
 _FUSED_PRE_CHANNELS = 4
 _FUSED_PRE_HIDDEN_SIZE = 3072
 _FUSED_PRE_GATE_BLOCK = 128
@@ -289,12 +289,12 @@ def _decode_mean_workers(device_index: int) -> tuple[torch.npu.Stream, ...]:
 
 
 def _parallel_precise_mean(squares, means, rows, workers):
-    """Keep each original single-row CANN mean, using independent output rows."""
+    """Use one CANN reduction shape for every precise row, including tails."""
     if means is None:
         means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
     if squares.is_contiguous():
-        # Keep single-row FP32 reduction order, including mixed/padded batches.
-        # Only consecutive precise rows may share a CANN operation.
+        # Keep one FP32 reduction shape, including single, mixed and padded
+        # batches. Do not combine precise rows across a prefill hole.
         at = 0
         while at < len(rows):
             end = at + 1
@@ -306,6 +306,11 @@ def _parallel_precise_mean(squares, means, rows, workers):
                     stop = start + size
                     torch.mean(squares[start:stop], dim=-1, keepdim=True, out=means[start:stop])
                     start = stop
+                if start < limit:
+                    rows_left = limit - start
+                    padded = torch.nn.functional.pad(squares[start:limit], (0, 0, 0, size - rows_left))
+                    reduced = torch.mean(padded, dim=-1, keepdim=True)
+                    means[start:limit].copy_(reduced[:rows_left])
             at = end
         return means
 
@@ -332,7 +337,7 @@ def _inverse_rms(
     layer_name: str | None = None,
 ) -> torch.Tensor:
     squares = x.square()
-    if x.shape[0] <= 1:
+    if x.shape[0] == 0:
         return (squares.mean(-1, keepdim=True) + eps).rsqrt()
     batch = get_flash_attention_metadata(layer_name)
     if batch is None or not any(batch.precise_decode_reqs):
@@ -345,8 +350,7 @@ def _inverse_rms(
     has_padding = row_end > batch.query_start_loc[-1]
     default = None if all(batch.precise_decode_reqs) and not has_padding else squares.mean(-1, keepdim=True)
     if (
-        mean_workers
-        and x.device.type == "npu"
+        x.device.type == "npu"
         and x.dtype == torch.float32
         and x.ndim == 2
         and x.shape[1] == 12288
@@ -359,8 +363,8 @@ def _inverse_rms(
             if precise
             for row in range(max(0, start - row_offset), min(x.shape[0], stop - row_offset))
         ]
-        if len(precise_rows) >= 6:
-            logger.info_once("HYV4 Decode runs precise iHC row means on parallel NPU streams")
+        if precise_rows:
+            logger.info_once("HYV4 Decode uses fixed-size precise iHC row means")
             means = _parallel_precise_mean(squares, default, precise_rows, mean_workers)
             return (means + eps).rsqrt()
 

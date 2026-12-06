@@ -76,7 +76,7 @@ class FlashGateLinear(GateLinear):
             # differently at different packed rows. BF16 checkpoint weights
             # and activations can use the BF16 GEMM with FP32 output directly.
             return torch.mm(x, weight.t(), out_dtype=torch.float32), None
-        if batch is None or len(batch.precise_decode_reqs) < 2 or not all(batch.precise_decode_reqs):
+        if batch is None or not batch.precise_decode_reqs or not all(batch.precise_decode_reqs):
             return super().forward(x)
 
         # Keep the FP32 router GEMM shape fixed across ordinary decode and
