@@ -194,6 +194,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "key_pool"
         "sparse_flash_attention_vllm"
         "fast_concat_qkv_beta"
         "chunk_gated_delta_rule_fwd_h_vllm"

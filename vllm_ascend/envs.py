@@ -49,6 +49,8 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Requires the Ascend 950 KeyPool extension and FlashInfer Ascend HY kernels.
+    "VLLM_ASCEND_HY4_KEYPOOL": lambda: _bool_env("VLLM_ASCEND_HY4_KEYPOOL", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

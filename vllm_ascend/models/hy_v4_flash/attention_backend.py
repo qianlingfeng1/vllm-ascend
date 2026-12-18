@@ -1299,6 +1299,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                             logical[requests],
                             max_groups,
                             quantized=True,
+                            page_groups=layer.decode_index_pages.shape[1],
                             num_heads=layer.indexer.num_heads,
                             head_dim=index_query.shape[-1],
                             ratio=ratio,

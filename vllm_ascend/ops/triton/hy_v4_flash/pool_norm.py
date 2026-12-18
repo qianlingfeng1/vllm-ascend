@@ -2,10 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash pool norm."""
 
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
+import torch_npu
 from vllm.models.hy_v4_flash.amd.indexpool_ops import gated_pool
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend import envs
+from vllm_ascend.device.device_config import is_950
 
 
 def pooled_keys(raw, value_weight, gate_weight, ape, norm_weight, eps):
@@ -30,7 +36,29 @@ def _pool_norm_kernel(projected, ape, gamma, output, ratio: tl.constexpr, width:
     tl.store(output + group * width + col, (pooled * inverse) * gain)
 
 
+@lru_cache(maxsize=32)
+def _pool_workspace(device, stream, groups):
+    # Each launch contains complete groups only. No state spans launches.
+    return (
+        torch.empty((2, groups * 4, 256), device=device, dtype=torch.float32),
+        torch.ones((1, 1), device=device, dtype=torch.int32),
+        torch.zeros((1,), device=device, dtype=torch.int32),
+    )
+
+
 def pool_norm(raw, projection, ape, gamma, epsilon):
+    groups, ratio, width = raw.shape
+    if (groups, ratio, width) != (16, 4, 128) or not envs.VLLM_ASCEND_HY4_KEYPOOL or not is_950():
+        return _original_norm(raw, projection, ape, gamma, epsilon)
+    state, table, pos = _pool_workspace(raw.device, torch.npu.current_stream().npu_stream, groups)
+    wk, gate = projection.split(width, dim=0)
+    keys = torch.ops._C_ascend.key_pool(
+        raw.float().reshape(1, -1, width).contiguous(), wk, gate, ape, state, table, pos, cmp_ratio=ratio
+    ).reshape(groups, width)
+    return torch_npu.npu_rms_norm(keys, gamma, epsilon=epsilon)[0].to(raw.dtype)
+
+
+def _original_norm(raw, projection, ape, gamma, epsilon):
     groups, ratio, width = raw.shape
     projected = torch.nn.functional.linear(raw.flatten(0, 1).float(), projection)
     output = torch.empty((groups, width), device=raw.device, dtype=raw.dtype)
