@@ -1,0 +1,7 @@
+pr: 2
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, HY4 Flash users with compatible FlashInfer Ascend kernels can
+      enable fused KeyPool and eight-request PoolKeyIndexer decode with
+      VLLM_ASCEND_HY4_KEYPOOL=1 and --block-size 512.
