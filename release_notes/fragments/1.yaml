@@ -1,0 +1,7 @@
+pr: 1
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, HY4 Flash users can enable experimental KeyPool and FlashInfer
+      PoolKeyIndexer decode with VLLM_ASCEND_HY4_KEYPOOL=1. This requires a build with
+      KeyPool and compatible FlashInfer Ascend HY kernels. The default path is unchanged.

@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     _SELECTION_BUDGET,
@@ -17,11 +18,20 @@ from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import mask_g
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import pack_c8_queries
 
 
+def _use_fi_indexer(batch, queries, heads, dim, ratio, budget, page_groups):
+    return (
+        (batch, queries, heads, dim, ratio, budget, page_groups) == (8, 6, 16, 128, 4, 511, 32)
+        and envs.VLLM_ASCEND_HY4_KEYPOOL
+        and is_950()
+    )
+
+
 def prepare_paged_indexpool_selection(
     visible,
     max_groups,
     *,
     quantized,
+    page_groups=None,
     num_heads=16,
     head_dim=INDEX_DIM,
     ratio=RATIO,
@@ -40,6 +50,25 @@ def prepare_paged_indexpool_selection(
         right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
         lengths = (right_edge // ratio).to(torch.int32).clamp_min(budget + 1)
         residual = (right_edge % ratio).to(torch.int32) if ratio != 1 else None
+    if quantized and _use_fi_indexer(batch, queries, num_heads, head_dim, ratio, budget, page_groups):
+        import flashinfer
+
+        # HY4 logical positions are zero-based, the FI plan takes counts.
+        count = (right_edge + 1).to(torch.int32).clamp(min=queries, max=max_groups * ratio)
+        lengths, residual = count // ratio, count % ratio
+        plan = flashinfer.hy.pool_key_indexer_metadata(
+            num_heads,
+            (budget + 1) * ratio,
+            ratio,
+            residual,
+            seqused_k=lengths,
+            max_seqlen_q=queries,
+            max_seqlen_k=max_groups,
+            layout_q="BSND",
+            layout_k="PA_BBND",
+            backend="ascendc",
+        )
+        return lengths, residual, plan
     metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
     metadata = metadata_op(
         num_heads,
@@ -89,6 +118,7 @@ def select_pages(
             visible,
             max_groups,
             quantized=scales is not None,
+            page_groups=pages.shape[1],
             num_heads=num_heads,
             head_dim=head_dim,
             ratio=ratio,
@@ -111,6 +141,25 @@ def select_pages(
     weights = weights.reshape(batch, queries, num_heads)
     if scales is not None:
         encoded, query_scales = pack_c8_queries(query)
+        if _use_fi_indexer(batch, queries, num_heads, head_dim, ratio, budget, pages.shape[1]):
+            import flashinfer
+
+            # Each 128-token page holds 32 pools. Expose its two 16-pool halves without copying keys.
+            lo = table.contiguous() * 2
+            split_table = torch.stack((lo, lo + 1), dim=-1).flatten(1)
+            selected, _ = flashinfer.hy.pool_key_indexer(
+                encoded.reshape(batch, queries, num_heads, head_dim),
+                pages.view(-1, 16, 1, 128),
+                weights.float().contiguous(),
+                query_scales.reshape(batch, queries, num_heads),
+                scales.view(-1, 16, 1),
+                (budget + 1) * ratio,
+                ratio,
+                metadata,
+                block_table=split_table,
+                backend="ascendc",
+            )
+            return selected.long().masked_fill_(visible[..., None] < 0, -1)
         groups, _ = ops.quant_lightning_indexer(
             encoded.reshape(batch, queries, num_heads, head_dim),
             pages,
