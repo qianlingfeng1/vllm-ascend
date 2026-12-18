@@ -41,6 +41,9 @@ def _prepare_c8_candidates(
     COMPACT: tl.constexpr,
     BLOCK: tl.constexpr,
     PRESERVE_GAPS: tl.constexpr = False,
+    logical=None,
+    snapshot=None,
+    SNAPSHOT_STRIDE: tl.constexpr = 0,
 ):
     """Share visibility, stable packing and CANN lengths without extra launches.
 
@@ -70,6 +73,15 @@ def _prepare_c8_candidates(
             tl.store(packed + row * WIDTH + lane, -1, (lane < WIDTH) & (lane >= length))
     else:
         value = tl.load(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, -1)
+        if logical is not None:
+            # FI returns fresh INT32 token IDs. Clear padded queries before
+            # the KV gather and widen only on store to the DFly buffer.
+            padded = tl.load(logical + row) < 0
+            value = tl.where(padded, -1, value)
+            if padded:
+                tl.store(source + row * ROW_STRIDE + lane * COLUMN_STRIDE, value, lane < WIDTH)
+            if snapshot is not None:
+                tl.store(snapshot + row * SNAPSHOT_STRIDE + lane, value, lane < WIDTH)
         live = value >= 0
         if COMPACT:
             live &= lane < WIDTH
@@ -98,7 +110,7 @@ def _empty_c8_metadata(rows, width, device):
     return lengths, torch.empty_like(lengths), torch.empty((rows, 1, 1, width), dtype=torch.int32, device=device)
 
 
-def compact_c8_metadata(selected, *, preserve_gaps=False):
+def compact_c8_metadata(selected, *, preserve_gaps=False, logical=None, snapshot=None):
     """Prepare CANN lengths and indices for packed candidates."""
     rows, width = selected.shape
     metadata = _empty_c8_metadata(rows, width, selected.device)
@@ -114,6 +126,9 @@ def compact_c8_metadata(selected, *, preserve_gaps=False):
         False,
         triton.next_power_of_2(width),
         PRESERVE_GAPS=preserve_gaps,
+        logical=logical,
+        snapshot=snapshot,
+        SNAPSHOT_STRIDE=0 if snapshot is None else snapshot.stride(0),
         num_warps=4,
     )
     return metadata

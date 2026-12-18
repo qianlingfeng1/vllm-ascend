@@ -20,7 +20,8 @@ from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuild
 from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend import envs
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
@@ -1254,6 +1255,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             num_queries,
             layer.indexer.ratio,
         )
+    fi_selected = False
     batched_selected = None
     # Keep paged selection within request counts with validated model accuracy.
     if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
@@ -1278,9 +1280,37 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     positions.ndim,
                 )
             logger.info_once("HYV4 Flash batches Decode IndexPool tail key encoding.")
+            fi_selected = (
+                batch_sparse
+                and use_c8_pages
+                and getattr(layer, "decode_data_fusions", False)
+                and (batch_size, num_queries, layer.indexer.num_heads, index_query.shape[-1], ratio, budget)
+                == (8, 6, 16, 128, 4, 511)
+                and layer.decode_index_pages.shape[1] == 128
+                and max_groups <= 65536
+                and meta.block_table.shape[1] <= 4096
+                and envs.VLLM_ASCEND_HY4_KEYPOOL
+                and is_950()
+            )
             parts = []
             for requests in tiles:
                 slots = slice(requests.start * num_queries, requests.stop * num_queries)
+                if fi_selected:
+                    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import flashinfer_select_pages
+
+                    parts.append(
+                        flashinfer_select_pages(
+                            index_query[slots],
+                            index_weight[slots],
+                            layer.decode_index_pages,
+                            page_scales,
+                            meta.block_table[requests],
+                            seq_lens[requests],
+                            max_groups,
+                            geometry,
+                        )
+                    )
+                    continue
                 options = {}
                 if use_c8_pages:
                     state_key = (
@@ -1321,7 +1351,9 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     )
                 )
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-            if use_c8_pages:
+            if fi_selected:
+                logger.info_once("HYV4 Flash uses FlashInfer PoolKeyIndexer for Decode.")
+            elif use_c8_pages:
                 logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
             else:
                 logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
@@ -1401,10 +1433,25 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if batch_sparse:
         logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
         selected = cast(torch.Tensor, batched_selected)
-        if snapshot is not None:
+        prepared = None
+        if fi_selected:
+            from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import compact_c8_metadata
+
+            # Reuse the existing candidate kernel for padding and the DFly snapshot.
+            prepared = compact_c8_metadata(
+                selected.flatten(0, 1), preserve_gaps=True, logical=logical.view(-1), snapshot=snapshot
+            )
+        elif snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
         context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, seq_lens=seq_lens
+            layer,
+            query,
+            cache,
+            meta.block_table[:batch_size],
+            block_size,
+            selected,
+            prepared_metadata=prepared,
+            seq_lens=seq_lens,
         )
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))

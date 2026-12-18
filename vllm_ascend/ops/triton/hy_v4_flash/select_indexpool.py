@@ -17,6 +17,46 @@ from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import mask_g
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import pack_c8_queries
 
 
+def flashinfer_select_pages(query, weights, pages, scales, table, seq_lens, max_groups, geometry):
+    """B8 verification on 128-pool pages. Share the plan across layers in this forward."""
+    import flashinfer
+
+    batch, queries = table.shape[0], query.shape[0] // table.shape[0]
+    heads, dim = query.shape[-2:]
+    key = ("fi_indexpool", max_groups, queries, heads)
+    plan = geometry.get(key)
+    if plan is None:
+        # seq_lens already counts tokens. Empty graph slots need a legal plan.
+        count = seq_lens.to(torch.int32).clamp(min=queries, max=max_groups * RATIO)
+        plan = flashinfer.hy.pool_key_indexer_metadata(
+            heads,
+            (BUDGET + 1) * RATIO,
+            RATIO,
+            count % RATIO,
+            seqused_k=count // RATIO,
+            max_seqlen_q=queries,
+            max_seqlen_k=max_groups,
+            layout_q="BSND",
+            layout_k="PA_BBND",
+            backend="ascendc",
+        )
+        geometry[key] = plan
+    encoded, query_scales = pack_c8_queries(query)
+    selected, _ = flashinfer.hy.pool_key_indexer(
+        encoded.view(batch, queries, heads, dim),
+        pages,
+        weights.view(batch, queries, heads),
+        query_scales.view(batch, queries, heads),
+        scales,
+        (BUDGET + 1) * RATIO,
+        RATIO,
+        plan,
+        block_table=table.contiguous(),
+        backend="ascendc",
+    )
+    return selected
+
+
 def prepare_paged_indexpool_selection(
     visible,
     max_groups,

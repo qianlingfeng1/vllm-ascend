@@ -7,6 +7,9 @@ import torch.nn.functional as F
 from vllm.models.hy_v4_flash.amd.indexpool_ops import gated_pool
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend import envs
+from vllm_ascend.device.device_config import is_950
+
 
 def pooled_keys(raw, value_weight, gate_weight, ape, norm_weight, eps):
     values = F.linear(raw.float(), value_weight)
@@ -32,6 +35,29 @@ def _pool_norm_kernel(projected, ape, gamma, output, ratio: tl.constexpr, width:
 
 def pool_norm(raw, projection, ape, gamma, epsilon):
     groups, ratio, width = raw.shape
+    if (
+        (groups, ratio, width) == (16, 4, 128)
+        and raw.dtype == torch.bfloat16
+        and projection.dtype == ape.dtype == gamma.dtype == torch.float32
+        and envs.VLLM_ASCEND_HY4_KEYPOOL
+        and is_950()
+    ):
+        import flashinfer
+
+        # Complete groups need no state cache. Supplying gamma fuses RMSNorm
+        # and the BF16 writeback into the cache-free BSH kernel.
+        wk, gate = projection.split(width, dim=0)
+        return flashinfer.hy4.key_pool(
+            raw.float().reshape(1, -1, width),
+            wk,
+            gate,
+            ape,
+            cmp_ratio=ratio,
+            norm_eps=epsilon,
+            rms_norm_weight=gamma,
+            backend="ascendc",
+        ).view(groups, width)
+
     projected = torch.nn.functional.linear(raw.flatten(0, 1).float(), projection)
     output = torch.empty((groups, width), device=raw.device, dtype=raw.dtype)
     _pool_norm_kernel[(groups,)](
