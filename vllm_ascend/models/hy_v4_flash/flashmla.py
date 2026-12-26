@@ -57,6 +57,12 @@ def initialize_cache(layer, max_num_reqs, device):
         (1 + max_num_reqs * ring_pages, page, 1, FLASHMLA_QK_DIM), dtype=torch.bfloat16, device=device
     )
     layer.flashmla_ring_pages = ring_pages
+    # Shared by all compatible layers on the same device. Construct it while
+    # profiling model memory and keep it alive across graph replays/reloads.
+    if getattr(layer, "decode_data_fusions", False) and getattr(layer, "fuse_c8_write", False):
+        from vllm_ascend.ops.triton.hy_v4_flash.window_qkv import make_scale_table
+
+        layer.flashmla_scales = make_scale_table(layer.flashmla_cache.device)
     adapter = FlashMLAImpl.load(
         FlashMLAConfig(layer.local_heads, layer.scale, mask_mode=4, sliding_window=layer.window)
     )
@@ -146,14 +152,61 @@ def window_plan(layer, meta, num_tokens, device):
     return plan
 
 
-def write_cache(layer, meta, payload, rope, scales):
-    """Preserve the original C8 quantizer's values before BF16 attention."""
+def try_prepare_window(layer, meta, positions, query, key, latent) -> bool:
+    """Import valid history and publish new rows after the KV connector wait."""
+    from vllm_ascend.ops.triton.hy_v4_flash.window_qkv import prepare_window_qkv_
+
+    n = query.shape[0]
+    ring = layer.flashmla_cache
+    cache = layer.kv_cache
+    batch = meta.decode_seq_lens.shape[0]
+    # Do not let an admitted or resumed request read a row overwritten by
+    # its first decode. Ring and physical page sizes are independent.
+    if (
+        not batch
+        or n % batch
+        or n != meta.query_start_loc[-1]
+        or meta.flashmla_request_slots is None
+        or ring is None
+        or layer.flashmla_ring_pages * ring.shape[1] < layer.window + n // batch
+    ):
+        return False
+    plan = window_plan(layer, meta, n, query.device)
+    if plan.seed_positions is None and getattr(meta, "flashmla_seed_reqs", ()):
+        return False
+    return prepare_window_qkv_(
+        layer.rotary_emb,
+        positions,
+        query,
+        key,
+        latent,
+        layer.flashmla_scales,
+        ring.view(-1, FLASHMLA_QK_DIM),
+        plan.write_slots,
+        meta.slot_mapping[:n],
+        cache.view(-1, layer.cache_width),
+        table=meta.block_table if plan.seed_positions is not None else None,
+        history=plan.seed_positions,
+        destinations=plan.seed_slots,
+        page=cache.shape[2],
+    )
+
+
+def write_cache(layer, meta, payload, rope, scales, *, packed=None, physical=None) -> bool:
+    """Write the BF16 ring and return True if the packed C8 cache is also complete."""
     plan = window_plan(layer, meta, payload.shape[0], payload.device)
     seed_decode_cache(layer, meta, plan)
     slots = plan.write_slots
+    if packed is not None and physical is not None:
+        from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_window_caches
+
+        ring = layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM)
+        if write_window_caches(payload, scales, rope, slots, ring, physical, packed):
+            return True
     latent = payload.reshape(-1, scales.shape[-1], 128).float() * scales.reshape(-1, scales.shape[-1], 1)
     rows = torch.cat((latent.flatten(1).bfloat16(), rope.reshape(-1, 64)), dim=-1)
     write_packed_cache_rows(layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM), slots, rows, None, None)
+    return False
 
 
 def write_packed(layer, meta, packed):

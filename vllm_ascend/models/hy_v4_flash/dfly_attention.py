@@ -255,8 +255,14 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             start = query_positions[requests, :1, None]
             if use_qsfa:
                 local_positions = selected[..., -width:]
-                local_offsets = (local_positions - start).masked_fill(local_positions < 0, -1)
-                slots = dfly_physical_slots(shared_history[requests], local_offsets, table, block_size)
+                slots = None
+                if HAS_TRITON and torch.npu.is_current_stream_capturing():
+                    from vllm_ascend.ops.triton.hy_v4_flash.dfly_slots import fused_dfly_slots
+
+                    slots = fused_dfly_slots(shared_history[requests], local_positions, start, table, block_size)
+                if slots is None:
+                    local_offsets = (local_positions - start).masked_fill(local_positions < 0, -1)
+                    slots = dfly_physical_slots(shared_history[requests], local_offsets, table, block_size)
                 context = draft_c8_attention(
                     query[tokens],
                     cache,

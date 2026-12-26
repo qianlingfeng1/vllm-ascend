@@ -1,0 +1,4 @@
+pr: 3
+entries:
+  - category: performance
+    text: HY4 Flash on Ascend 950 batches DFly vocabulary projections and overlaps index queries with cache preparation. In four-card decode tests with 131,072 input tokens, the projection change alone reduced mean inter-token latency by about 5%.

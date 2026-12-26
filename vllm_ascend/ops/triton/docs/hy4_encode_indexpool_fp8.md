@@ -72,3 +72,15 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
 Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+
+## Rotated decode queries
+
+The A5 graph path can call `try_encode_rotated_queries(query, cos, sin)`.
+The contiguous BF16 query has shape `[tokens, heads, 128]`. Both factors are
+contiguous FP32 tensors of shape `[tokens, 1, 32]` on the same device. The
+caller supplies factors from the forward-local cache on the current stream.
+The kernel maps the final 64 lanes from interleaved pairs to separate real
+and imaginary halves. It rounds to BF16 before the FWHT, with fused FP
+contraction disabled. The returned FP32 grid values use the same transform
+as the separate decoder. Empty or incompatible inputs return `None` and the
+caller uses the existing two-step implementation. No query data is modified.

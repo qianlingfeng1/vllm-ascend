@@ -718,5 +718,44 @@ def test_fuse012_local_inputs_preserve_sampling(monkeypatch, unpacked):
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
     monkeypatch.setattr(upstream_speculator, "greedy_argmax", lambda logits: logits.argmax(dim=-1))
     inputs = LocalHeadInputs(torch.eye(2), torch.eye(2).flip(0), torch.tensor([[2.0], [0.0]]))
-    features = inputs if unpacked else torch.cat(inputs, dim=-1)
+    features = inputs if unpacked else torch.cat(inputs[:3], dim=-1)
     assert spec._sample_step(0, features).tolist() == [1, 1]
+    # A supplied base must override the hidden-state projection only.
+    base = inputs.hidden.flip(0)
+    assert spec._sample_step(0, inputs._replace(base_logits=base)).tolist() == [1, 0]
+
+
+@pytest.mark.parametrize("batch,width", [(3, 2), (8, 5), (16, 5)])
+def test_batched_base_projection_order_and_fallback(batch, width):
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.hy_v4_flash.dfly21 import _project_steps
+
+    def project(head, rows, *, skip_gather):
+        assert not skip_gather
+        assert rows.is_contiguous()
+        return rows @ head.weight.T
+
+    proc = Mock(side_effect=project, head_dtype=None)
+    draft = SimpleNamespace(logits_processor=proc)
+    hidden = torch.arange(batch * width * 3, dtype=torch.bfloat16).view(batch, width, 3)
+    head = SimpleNamespace(weight=torch.eye(3, dtype=hidden.dtype), quant_method=Mock(spec=UnquantizedEmbeddingMethod))
+    result = _project_steps(draft, head, hidden)
+    assert result.is_contiguous()
+    torch.testing.assert_close(result, hidden.transpose(0, 1), atol=0, rtol=0)
+    proc.assert_called_once()
+
+    proc.reset_mock()
+    assert _project_steps(draft, head, hidden[:, :1]) is None
+    assert _project_steps(draft, head, hidden.float()) is None
+    proc.head_dtype = torch.float32
+    assert _project_steps(draft, head, hidden) is None
+    proc.head_dtype = None
+    head.weight = head.weight.float()
+    assert _project_steps(draft, head, hidden) is None
+    head.weight = torch.empty(4096 * 1024, 3, device="meta", dtype=hidden.dtype)
+    assert _project_steps(draft, head, hidden) is None
+    head.weight = torch.eye(3, dtype=hidden.dtype)
+    head.quant_method = object()
+    assert _project_steps(draft, head, hidden) is None
+    proc.assert_not_called()

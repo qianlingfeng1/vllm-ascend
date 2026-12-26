@@ -104,12 +104,9 @@ def encode_indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _indexpool_encode_fused(
-    vectors, output, width: tl.constexpr, levels: tl.constexpr, quant_max: tl.constexpr, min_amax: tl.constexpr
+def _indexpool_fwht(
+    value, lane, width: tl.constexpr, levels: tl.constexpr, quant_max: tl.constexpr, min_amax: tl.constexpr
 ):
-    row = tl.program_id(0)
-    lane = tl.arange(0, width)
-    value = tl.load(vectors + row * width + lane).to(tl.float32)
     for level in tl.static_range(levels):
         stride = 1 << level
         partner = tl.gather(value, lane ^ stride, 0)
@@ -124,7 +121,85 @@ def _indexpool_encode_fused(
     inverse_unit = ((_FP32_EXPONENT_BIAS - exponent) << _FP32_FRACTION_BITS).to(tl.float32, bitcast=True)
     rounded = tl.extra.cann.libdevice.nearbyint(magnitude * inverse_unit)
     sign = tl.where(value > 0, 1.0, tl.where(value < 0, -1.0, 0.0))
-    tl.store(output + row * width + lane, rounded * unit * sign * scale)
+    return rounded * unit * sign * scale
+
+
+@triton.jit
+def _indexpool_encode_fused(
+    vectors, output, width: tl.constexpr, levels: tl.constexpr, quant_max: tl.constexpr, min_amax: tl.constexpr
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, width)
+    value = tl.load(vectors + row * width + lane).to(tl.float32)
+    encoded = _indexpool_fwht(value, lane, width, levels, quant_max, min_amax)
+    tl.store(output + row * width + lane, encoded)
+
+
+@triton.jit
+def _rotated_index_query(
+    vectors,
+    cosine,
+    sine,
+    output,
+    heads: tl.constexpr,
+    width: tl.constexpr,
+    levels: tl.constexpr,
+    quant_max: tl.constexpr,
+    min_amax: tl.constexpr,
+):
+    row = tl.program_id(0)
+    token = row // heads
+    lane = tl.arange(0, width)
+    phase = lane % 32
+    value = tl.load(vectors + row * width + lane).to(tl.float32)
+    even = tl.gather(value, 64 + phase * 2, 0)
+    odd = tl.gather(value, 65 + phase * 2, 0)
+    cos = tl.load(cosine + token * 32 + phase)
+    sin = tl.load(sine + token * 32 + phase)
+    real = even * cos - odd * sin
+    imag = odd * cos + even * sin
+    # Match the native split-half layout. The intermediate BF16 rounding
+    # precedes the first Hadamard butterfly, including on the non-RoPE lanes.
+    rotated = tl.where(lane < 64, value, tl.where(lane < 96, real, imag))
+    rounded = rotated.to(tl.bfloat16).to(tl.float32)
+    encoded = _indexpool_fwht(rounded, lane, width, levels, quant_max, min_amax)
+    tl.store(output + row * width + lane, encoded)
+
+
+def try_encode_rotated_queries(query, cos, sin):
+    """Return FP32 grid values for contiguous A5 decode queries or defer."""
+    if (
+        query.device.type != "npu"
+        or query.ndim != 3
+        or query.shape[-1] != INDEX_DIM
+        or INDEX_DIM != 128
+        or query.dtype != torch.bfloat16
+        or not query.is_contiguous()
+        or not query.numel()
+        or any(
+            t.shape != (query.shape[0], 1, 32)
+            or t.dtype != torch.float32
+            or t.device != query.device
+            or not t.is_contiguous()
+            for t in (cos, sin)
+        )
+    ):
+        return None
+    output = torch.empty_like(query, dtype=torch.float32)
+    _rotated_index_query[(query.numel() // INDEX_DIM,)](
+        query,
+        cos,
+        sin,
+        output,
+        query.shape[1],
+        INDEX_DIM,
+        INDEX_DIM.bit_length() - 1,
+        FP8_MAX,
+        _MIN_AMAX,
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
+    return output
 
 
 def encode_indexpool_fp8_fused(vectors):
