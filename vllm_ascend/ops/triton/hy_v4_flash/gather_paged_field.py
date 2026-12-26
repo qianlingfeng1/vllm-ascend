@@ -187,3 +187,101 @@ def gather_packed_c8_rows(cache, table, block_size, positions):
     output = torch.empty((*positions.shape, C8_ROW_BYTES), device=cache.device, dtype=cache.dtype)
     _gather_fields(cache, table, positions, output, block_size, 0, 32, clamp_negative=True, flat_positions=False)
     return output
+
+
+@triton.jit
+def _tail_fields(
+    cache,
+    table,
+    lengths,
+    raw,
+    coords,
+    first,
+    end,
+    WORDS: tl.constexpr,
+    OFFSET: tl.constexpr,
+    PAGE: tl.constexpr,
+    TABLE_S: tl.constexpr,
+    LEN_S: tl.constexpr,
+    QUERIES: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = row // WIDTH
+    length = tl.load(lengths + req * LEN_S).to(tl.int64)
+    a = tl.maximum(length - QUERIES, 0) // 4
+    b = length // 4
+    if (row % WIDTH) == 0:
+        tl.store(first + req, a)
+        tl.store(end + req, b)
+    pos = a * 4 + row % WIDTH
+    # As in the original gather, pad incomplete groups with physical row
+    # table[req,0]*PAGE. The active interval remains [a,b).
+    pos = tl.where(pos < 4 * b, pos, 0)
+    page = tl.load(table + req * TABLE_S + pos // PAGE).to(tl.int64)
+    src = cache + (page * PAGE + pos % PAGE) * WORDS + OFFSET
+    lane = tl.arange(0, 64)
+    field = tl.load(src + lane)
+    tl.store(raw + row * 64 + lane, field)
+    m = tl.arange(0, 8)
+    loc = tl.load(src + 64 + m, m < 6, other=0)
+    tl.store(coords + row * 6 + m, loc, m < 6)
+
+
+def tail_fields(cache, table, page, lengths, num_queries, ratio, offset, end, position_ndim):
+    """Read raw BF16 index features and packed INT64 coordinates for the decode tail."""
+    if not (
+        HAS_TRITON
+        and is_950()
+        and cache.device.type == "npu"
+        and cache.device == table.device == lengths.device
+        and cache.ndim == 2
+        and cache.dtype == torch.uint8
+        and cache.is_contiguous()
+        and cache.storage_offset() % 4 == 0
+        and cache.shape[1] % 4 == 0
+        and cache.shape[0] >= page
+        and cache.shape[0] % page == 0
+        and page in (64, 128)
+        and ratio == 4
+        and 1 <= num_queries <= 6
+        and 0 <= offset < end <= cache.shape[1]
+        and end - offset == 280
+        and offset % 4 == 0
+        and table.ndim == 2
+        and table.stride(1) == 1
+        and table.stride(0) > 0
+        and table.shape[1] > 0
+        and table.dtype in (torch.int32, torch.int64)
+        and lengths.ndim == 1
+        and lengths.dtype in (torch.int32, torch.int64)
+        and table.shape[0] == lengths.shape[0]
+        and 0 < table.shape[0] <= 32
+        and position_ndim in (1, 2)
+    ):
+        return None
+    width = (num_queries + 3) // 4 * 4
+    rows = table.shape[0] * width
+    raw = cache.new_empty((rows, 64), dtype=torch.int32)
+    coords = cache.new_empty((rows, 6), dtype=torch.int32)
+    first = torch.empty_like(lengths, memory_format=torch.contiguous_format)
+    stop = torch.empty_like(first)
+    _tail_fields[(rows,)](
+        cache.view(torch.int32),
+        table,
+        lengths,
+        raw,
+        coords,
+        first,
+        stop,
+        cache.shape[1] // 4,
+        offset // 4,
+        page,
+        table.stride(0),
+        lengths.stride(0),
+        num_queries,
+        width,
+        num_warps=1,
+    )
+    pos = coords.view(torch.int64)
+    return raw.view(torch.bfloat16), pos[:, 0] if position_ndim == 1 else pos.T, first, stop

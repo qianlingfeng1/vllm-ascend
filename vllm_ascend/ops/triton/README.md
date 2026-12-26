@@ -240,5 +240,7 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | Prefill field packing, decode rotary packing and in-place rotation of private absorbed queries. See the [operator contract](docs/hy4_pack_attention_projections.md). |
 | [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | Pooled keys and the existing FP32 pooling/statistics variants; [operator contract](docs/hy4_pool_norm.md). |
 | [hy_v4_flash/select_indexpool.py](hy_v4_flash/select_indexpool.py) | HY4 select indexpool; [operator contract](docs/hy4_select_indexpool.md). |
+| [hy_v4_flash/value_gate_mx.py](hy_v4_flash/value_gate_mx.py) | Absorbed HY4 value projection, optional slot masking, output gate and MXFP8 input for the output projection. [Operator contract](docs/hy4_value_gate_mx.md). |
+| [hy_v4_flash/window_qkv.py](hy_v4_flash/window_qkv.py) | HY4 FlashMLA rotary and cache update, [operator contract](docs/hy4_window_qkv.md) |
 | [hy_v4_flash/write_c8_rows.py](hy_v4_flash/write_c8_rows.py) | HY4 write c8 rows; [operator contract](docs/hy4_write_c8_rows.md). |
 | [hy_v4_flash/mla_utils.py](hy_v4_flash/mla_utils.py) | Shared target/draft MLA addressing, C8 dequantization and CANN/BMM helpers; [operator contract](docs/hy4_mla_utils.md). |

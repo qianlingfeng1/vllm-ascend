@@ -198,6 +198,15 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
 
+@dataclass(frozen=True)
+class PendingValueProjection:
+    """Paged attention result whose value projection waits for a separate gate stream."""
+
+    context: torch.Tensor
+    weight: torch.Tensor
+    slots: torch.Tensor | None = None
+
+
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod
     def forward_paged(
@@ -214,6 +223,8 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         *,
         reuse_prefill_output=False,
         pending_index=None,
+        defer_value=False,
+        window_written=False,
     ):
         cache = layer.kv_cache.view(-1, layer.cache_width)
         block_size = layer.kv_cache.shape[2]
@@ -246,16 +257,18 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 q_c.record_stream(index_stream)
                 projected_index = layer.indexer.project_queries(hidden[:num_tokens], q_c[:num_tokens])
             logger.info_once("HYV4 Prefill overlaps index query projections with the cache update.")
-        keys = layer._write_cache_rows(
-            cache,
-            meta,
-            hidden,
-            kv_c,
-            k_pe,
-            positions,
-            num_tokens,
-            full_graph=full_graph,
-        )
+        keys = None
+        if not window_written:
+            keys = layer._write_cache_rows(
+                cache,
+                meta,
+                hidden,
+                kv_c,
+                k_pe,
+                positions,
+                num_tokens,
+                full_graph=full_graph,
+            )
         if not full_graph and getattr(layer, "flashmla_cache", None) is not None and meta.flashmla_request_slots_cpu:
             from .flashmla import seed_cache
 
@@ -283,10 +296,21 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if full_graph:
-            _forward_decode_graph(
-                layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, pending_index=pending_index
+            pending = _forward_decode_graph(
+                layer,
+                meta,
+                cache,
+                block_size,
+                hidden,
+                q_c,
+                positions,
+                query,
+                wv,
+                out,
+                pending_index=pending_index,
+                defer_value=defer_value and query.shape[0] == out.shape[0],
             )
-            return out
+            return out if pending is None else pending
 
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
@@ -1115,7 +1139,7 @@ def _attend_decode_request(
 
 
 def _forward_decode_graph(
-    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, pending_index=None
+    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, pending_index=None, defer_value=False
 ):
     seq_lens = meta.decode_seq_lens
     num_tokens = query.shape[0]
@@ -1132,6 +1156,8 @@ def _forward_decode_graph(
 
         plan = window_plan(layer, meta, num_tokens, query.device)
         context = attend_window(layer, meta, query, plan=plan)
+        if defer_value:
+            return PendingValueProjection(context, wv, plan.write_slots)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         out[:num_tokens].masked_fill_(plan.write_slots[:, None] < 0, 0)
@@ -1549,6 +1575,8 @@ def _forward_decode_graph(
             seq_lens=seq_lens,
             preserve_gaps=use_pki,
         )
+        if defer_value and layer.indexer is not None:
+            return PendingValueProjection(context, wv)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         return
@@ -1687,13 +1715,39 @@ def _update_decode_pool_batched(
     layer, cache, tables, block_size, seq_lens, num_queries, position_ndim, *, decode_factor_cache=None
 ):
     ratio = layer.indexer.ratio
-    first = (seq_lens - num_queries).clamp_min(0) // ratio
-    end = seq_lens // ratio
     groups_per_request = (num_queries + ratio - 1) // ratio
-    width = groups_per_request * ratio
-    history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
-    history = history.masked_fill(history >= end[:, None] * ratio, 0)
-    raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
+    fields = None
+    if (
+        HAS_TRITON
+        and layer.ops is triton_ops
+        and getattr(layer, "decode_index_scales", None) is not None
+        and layer.use_fp8_cache
+        and layer.use_pd_decode
+        and cache.device.type == "npu"
+        and torch.npu.is_current_stream_capturing()
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import tail_fields
+
+        fields = tail_fields(
+            cache,
+            tables,
+            block_size,
+            seq_lens,
+            num_queries,
+            ratio,
+            layer.kv_storage_width,
+            layer.token_storage_width,
+            position_ndim,
+        )
+    if fields is not None:
+        raw, key_pos, first, end = fields
+    else:
+        first = (seq_lens - num_queries).clamp_min(0) // ratio
+        end = seq_lens // ratio
+        width = groups_per_request * ratio
+        history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
+        history = history.masked_fill(history >= end[:, None] * ratio, 0)
+        raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True, decode_factor_cache=decode_factor_cache)
     keys = keys.reshape(tables.shape[0], groups_per_request, -1)
     if getattr(layer, "decode_index_scales", None) is not None and layer.ops is triton_ops and keys.is_contiguous():
