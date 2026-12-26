@@ -291,3 +291,85 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
             expected_rows = dequantize_c8_rows(packed).bfloat16()[0]
             dst = first_page * ring_page + history % (layer.flashmla_ring_pages * ring_page)
             assert torch.equal(layer.flashmla_cache.view(-1, 576)[dst].cpu(), expected_rows.cpu())
+
+
+@pytest.mark.parametrize("rows", [1, 6, 12, 96, 192, 511])
+@pytest.mark.parametrize("sections", [(16, 8, 8), (10, 11, 11)])
+@torch.inference_mode()
+def test_absorbed_query_rotary_replay(rows, sections):
+    from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+
+    from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
+    from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import rotate_absorbed_query_
+
+    device = torch.device("npu")
+    dtype = torch.bfloat16
+    table = torch.randn(4096, 64, device=device, dtype=dtype)
+    rope = SimpleNamespace(
+        mrope_section=sections,
+        mrope_interleaved=True,
+        is_neox_style=False,
+        head_size=64,
+        rotary_dim=64,
+        _match_cos_sin_cache_dtype=lambda _: table,
+    )
+    layer = SimpleNamespace(
+        _decode_key_projection=object(),
+        _decode_value_projection=object(),
+        _hy4_quant_prolog=object(),
+        latent_dim=512,
+    )
+    positions = torch.randint(0, table.shape[0], (3, rows * 2), device=device)[:, ::2]
+    packed = torch.randn(rows, 64, 576, device=device, dtype=dtype)
+    kv = torch.randn(rows, 576, device=device, dtype=dtype)
+    tail = packed[..., 512:]
+    key = kv[:, 512:]
+    before = packed.clone()
+    kv_before = kv.clone()
+    assert rotate_absorbed_query_(tail, key, positions, rope) is not None
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=torch.npu.Stream()):
+        new_key = rotate_absorbed_query_(tail, key, positions, rope)
+        full, weight = HY4MLACacheMixin._absorb_query(layer, packed[..., :512], tail)
+    assert weight is layer._decode_value_projection and full.data_ptr() == packed.data_ptr()
+    assert new_key is not None and new_key.is_contiguous() and new_key.data_ptr() != key.data_ptr()
+    for index in range(3):
+        before.normal_()
+        packed.copy_(before)
+        kv_before.normal_()
+        kv.copy_(kv_before)
+        positions.random_(0, table.shape[0])
+        positions[:, 0] = [-1, 0, table.shape[0] - 1][index]
+        c, s = table[positions].chunk(2, dim=-1)
+        expected_q, expected_k = triton_mrope(
+            before[..., 512:].flatten(1).contiguous(),
+            kv_before[:, 512:].clone(memory_format=torch.contiguous_format),
+            c,
+            s,
+            list(sections),
+            64,
+            64,
+            True,
+            False,
+        )
+        before[..., 512:].copy_(expected_q.reshape_as(tail))
+        graph.replay()
+        assert torch.equal(new_key.view(torch.int16), expected_k.view(torch.int16))
+        assert torch.equal(kv.view(torch.int16), kv_before.view(torch.int16))
+        assert torch.equal(full.view(torch.int16), before.view(torch.int16))
+
+    # A rotated tail in another allocation still needs a real concatenation.
+    other = torch.randn_like(packed)
+    copied, _ = HY4MLACacheMixin._absorb_query(layer, packed[..., :512], other[..., 512:])
+    assert copied.data_ptr() != packed.data_ptr()
+    assert torch.equal(copied, torch.cat((packed[..., :512], other[..., 512:]), dim=-1))
+    for q, k, pos in (
+        (tail.contiguous(), key, positions),
+        (tail, key, positions[0]),
+        (tail[:, :32], key, positions),
+        (tail, key.float(), positions),
+    ):
+        assert rotate_absorbed_query_(q, k, pos, rope) is None
+    assert torch.equal(kv.view(torch.int16), kv_before.view(torch.int16))
+    assert torch.equal(packed.view(torch.int16), before.view(torch.int16))

@@ -1121,6 +1121,44 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             )
         return FullAttentionManager.layer_config(MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT))
 
+    def _start_decode_index_query(self, meta, hidden, q_c, positions):
+        """Launch the independent IndexPool query ahead of MLA cache preparation."""
+        if (
+            self.indexer is None
+            or q_c is None
+            or not self.use_pd_decode
+            or not self.overlap_attn_output_gate
+            or self.sequence_parallel_output
+            or getattr(self, "_short_indexpool_capture", False)
+            or self.max_model_len <= (self.indexer.budget + 1) * self.indexer.ratio
+            or hidden.device.type != "npu"
+            or not torch.npu.is_current_stream_capturing()
+        ):
+            return None
+
+        count = meta.query_start_loc[-1]
+        if not count:
+            return None
+        main = torch.npu.current_stream(hidden.device)
+        side = _prefill_index_projection_stream(hidden.device)
+        side.wait_stream(main)
+        with npu_stream_switch(side, enabled=True):
+            for value in (hidden, q_c, positions):
+                value.record_stream(side)
+            # Position factors may be shared by layers on this stream in the
+            # same forward. No KV pages or request-dependent keys are read.
+            key = (positions.data_ptr(), positions.shape, positions.stride(), count, q_c.device, side.npu_stream)
+            context = get_forward_context()
+            factors = context.additional_kwargs.setdefault("hy4_indexer_factors", {}).setdefault(key, {})
+            query, weight = self.indexer.encode_queries(
+                hidden[:count],
+                q_c[:count],
+                positions[..., :count],
+                full_graph=True,
+                decode_factor_cache=(factors, "query"),
+            )
+        return side, query, weight
+
     def _project_query(self, hidden_states, q_a=None):
         if q_a is None:
             q_a = self.q_a_proj(hidden_states)[0]
@@ -1259,12 +1297,13 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and meta.query_start_loc[0] == 0
         )
         quant_prolog = getattr(self, "_hy4_quant_prolog", None)
-        if (
+        use_quant_prolog = (
             quant_prolog is not None
             and graph_decode
             and hidden_states.dtype == torch.bfloat16
             and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
-        ):
+        )
+        if use_quant_prolog:
             from .quant_mla_prolog import project
 
             q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
@@ -1300,16 +1339,30 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
                 q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
             kv_c = self.kv_a_layernorm(kv_c)
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
-
-        rotary_inputs = (
-            pack_decode_rotary_inputs(q_pe, k_pe)
-            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
-            else None
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import (
+            pack_decode_rotary_inputs,
+            rotate_absorbed_query_,
         )
-        if rotary_inputs is None:
-            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
-        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
+
+        pending_index = self._start_decode_index_query(meta, hidden_states, q_c, positions) if graph_decode else None
+
+        # Only the private Q returned by the SWA prolog can be updated. Its
+        # latent prefix is already in the layout consumed by FlashMLA.
+        rotated_key = None
+        decode_fusions = getattr(self, "decode_data_fusions", False) and graph_decode
+        if use_quant_prolog and decode_fusions and self.use_flashmla_window:
+            rotated_key = rotate_absorbed_query_(q_pe, k_pe, positions, self.rotary_emb)
+        if rotated_key is not None:
+            k_pe = rotated_key
+        else:
+            rotary_inputs = (
+                pack_decode_rotary_inputs(q_pe, k_pe)
+                if decode_fusions and torch.npu.is_current_stream_capturing()
+                else None
+            )
+            if rotary_inputs is None:
+                rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
+            q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
@@ -1333,7 +1386,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 gate = self._project_output_gate(hidden_states, fuse_gate)
 
         out = self._forward_paged(
-            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+            hidden_states,
+            q_c,
+            q_nope,
+            q_pe,
+            kv_c,
+            k_pe,
+            positions,
+            out,
+            reuse_prefill_output=full_prefill,
+            pending_index=pending_index,
         )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
@@ -1380,6 +1442,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         out,
         *,
         reuse_prefill_output=False,
+        pending_index=None,
     ):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
@@ -1397,6 +1460,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             positions,
             out,
             reuse_prefill_output=reuse_prefill_output,
+            pending_index=pending_index,
         )
         # The single packed tensor includes IndexPool and position state.
         maybe_save_kv_layer_to_connector(self.layer_name, [self.kv_cache])
@@ -1445,7 +1509,17 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             ):
                 from .flashmla import write_cache
 
-                write_cache(self, meta, payload, k_pe[:num_tokens], scales)
+                combined = keys is None and self.use_pd_decode and torch.npu.is_current_stream_capturing()
+                if write_cache(
+                    self,
+                    meta,
+                    payload,
+                    k_pe[:num_tokens],
+                    scales,
+                    packed=cache if combined else None,
+                    physical=slots,
+                ):
+                    return None
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,

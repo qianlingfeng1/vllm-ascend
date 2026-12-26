@@ -146,14 +146,21 @@ def window_plan(layer, meta, num_tokens, device):
     return plan
 
 
-def write_cache(layer, meta, payload, rope, scales):
-    """Preserve the original C8 quantizer's values before BF16 attention."""
+def write_cache(layer, meta, payload, rope, scales, *, packed=None, physical=None) -> bool:
+    """Write the BF16 ring and return True if the packed C8 cache is also complete."""
     plan = window_plan(layer, meta, payload.shape[0], payload.device)
     seed_decode_cache(layer, meta, plan)
     slots = plan.write_slots
+    if packed is not None and physical is not None:
+        from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_window_caches
+
+        ring = layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM)
+        if write_window_caches(payload, scales, rope, slots, ring, physical, packed):
+            return True
     latent = payload.reshape(-1, scales.shape[-1], 128).float() * scales.reshape(-1, scales.shape[-1], 1)
     rows = torch.cat((latent.flatten(1).bfloat16(), rope.reshape(-1, 64)), dim=-1)
     write_packed_cache_rows(layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM), slots, rows, None, None)
+    return False
 
 
 def write_packed(layer, meta, packed):

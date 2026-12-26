@@ -86,6 +86,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [mistral/mla_k_rope.py](mistral/mla_k_rope.py) | Mistral MLA key RoPE; [operator document](docs/mistral_mla_k_rope.md) |
 | [mistral/indexer_q.py](mistral/indexer_q.py) | Mistral Indexer query/weight preparation; [operator document](docs/mistral_indexer_q.md) |
 | [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
+| [hy_v4_flash/dfly_slots.py](hy_v4_flash/dfly_slots.py) | HY4 DFly physical slots for C8 attention, [operator contract](docs/hy4_dfly_slots.md) |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
@@ -236,7 +237,7 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | IndexPool phase/rotation, native input packing and output copy/cast; [operator contract](docs/hy4_indexpool_rope.md). |
 | [hy_v4_flash/indexpool_scores.py](hy_v4_flash/indexpool_scores.py) | HY4 indexpool scores; [operator contract](docs/hy4_indexpool_scores.md). |
 | [hy_v4_flash/mrope_factors.py](hy_v4_flash/mrope_factors.py) | HY4 mrope factors; [operator contract](docs/hy4_mrope_factors.md). |
-| [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | Prefill full-field packing and the separate Decode rotary-only path; [operator contract](docs/hy4_pack_attention_projections.md). |
+| [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | Prefill field packing, decode rotary packing and in-place rotation of private absorbed queries. See the [operator contract](docs/hy4_pack_attention_projections.md). |
 | [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | Pooled keys and the existing FP32 pooling/statistics variants; [operator contract](docs/hy4_pool_norm.md). |
 | [hy_v4_flash/select_indexpool.py](hy_v4_flash/select_indexpool.py) | HY4 select indexpool; [operator contract](docs/hy4_select_indexpool.md). |
 | [hy_v4_flash/write_c8_rows.py](hy_v4_flash/write_c8_rows.py) | HY4 write c8 rows; [operator contract](docs/hy4_write_c8_rows.md). |

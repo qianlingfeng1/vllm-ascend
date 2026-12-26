@@ -201,7 +201,19 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod
     def forward_paged(
-        layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
+        layer,
+        meta,
+        hidden,
+        q_c,
+        q_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        positions,
+        out,
+        *,
+        reuse_prefill_output=False,
+        pending_index=None,
     ):
         cache = layer.kv_cache.view(-1, layer.cache_width)
         block_size = layer.kv_cache.shape[2]
@@ -271,7 +283,9 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if full_graph:
-            _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
+            _forward_decode_graph(
+                layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, pending_index=pending_index
+            )
             return out
 
         if keys is not None and layer.incremental_index_pool:
@@ -1100,7 +1114,9 @@ def _attend_decode_request(
     out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
 
-def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
+def _forward_decode_graph(
+    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, pending_index=None
+):
     seq_lens = meta.decode_seq_lens
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
@@ -1253,13 +1269,20 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     page_scales = layer.decode_index_scales
     use_c8_pages = page_scales is not None and num_queries <= PAGED_C8_MAX_QUERIES
     if score_groups:
-        index_query, index_weight = layer.indexer.encode_queries(
-            hidden[:num_tokens],
-            q_c[:num_tokens],
-            positions[..., :num_tokens],
-            full_graph=True,
-            decode_factor_cache=(geometry, "query"),
-        )
+        if pending_index is None:
+            index_query, index_weight = layer.indexer.encode_queries(
+                hidden[:num_tokens],
+                q_c[:num_tokens],
+                positions[..., :num_tokens],
+                full_graph=True,
+                decode_factor_cache=(geometry, "query"),
+            )
+        else:
+            stream, index_query, index_weight = pending_index
+            main = torch.npu.current_stream(hidden.device)
+            main.wait_stream(stream)
+            index_query.record_stream(main)
+            index_weight.record_stream(main)
         use_paged_pool = (
             (use_c8_pages or (page_scales is None and layer.fuse_indexpool_select))
             and layer.incremental_index_pool

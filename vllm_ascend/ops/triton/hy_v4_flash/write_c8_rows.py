@@ -269,3 +269,125 @@ def write_prefill_c8_rows(cache, slots, latent, rope, scales, keys=None, positio
     write_packed_cache_rows(cache, slots, payload, keys, positions)
     if index_norm is not None:
         return keys
+
+
+@triton.jit
+def _write_window_groups(
+    bits,
+    scales,
+    rotary,
+    slots,
+    ring,
+    physical,
+    kv,
+    kv_rope,
+    kv_scale,
+    kv_tail,
+    WIDTH: tl.constexpr,
+    ROPE_STRIDE: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
+    # The first four programs own disjoint latent slices. The last
+    # two publish the rotary vector and the scales/padding respectively.
+    program = tl.program_id(0)
+    row = (program // GROUPS).to(tl.int64)
+    section = program % GROUPS
+    slot = tl.load(slots + row).to(tl.int64)
+    physical_slot = tl.load(physical + row).to(tl.int64)
+    dst = tl.maximum(slot, 0) * 576
+    dest = tl.maximum(physical_slot, 0)
+    if section < 4:
+        lane = section * 128 + tl.arange(0, 128)
+        raw = tl.load(bits + row * 512 + lane)
+        scale = tl.load(scales + row * 4 + section)
+        value = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        if slot >= 0:
+            tl.store(
+                ring + dst + lane,
+                tl.cast(value * scale, tl.bfloat16, fp_downcast_rounding="rtne"),
+            )
+        if physical_slot >= 0:
+            tl.store(kv + dest * WIDTH + lane, raw)
+    else:
+        if section == 4:
+            lane_pe = tl.arange(0, 64)
+            pe = tl.load(rotary + row * ROPE_STRIDE + lane_pe)
+            if slot >= 0:
+                tl.store(ring + dst + 512 + lane_pe, pe)
+            if physical_slot >= 0:
+                tl.store(kv_rope + dest * (WIDTH // 2) + 256 + lane_pe, pe)
+        else:
+            if physical_slot >= 0:
+                lane_scale = tl.arange(0, 4)
+                s = tl.load(scales + row * 4 + lane_scale)
+                tl.store(kv_scale + dest * (WIDTH // 4) + 160 + lane_scale, s)
+                if WIDTH > 656:
+                    lane_tail = 164 + tl.arange(0, 128)
+                    tl.store(
+                        kv_tail + dest * (WIDTH // 4) + lane_tail,
+                        0,
+                        lane_tail < WIDTH // 4,
+                    )
+
+
+def write_window_caches(
+    payload: torch.Tensor,
+    scales: torch.Tensor,
+    rope: torch.Tensor,
+    slots: torch.Tensor,
+    ring: torch.Tensor,
+    physical: torch.Tensor,
+    cache: torch.Tensor,
+) -> bool:
+    """Publish the same quantized SWA rows to the packed cache and BF16 ring.
+
+    Negative slots skip only their corresponding store. The caller supplies
+    unique live destinations for each view and reserves ring page zero.
+    Unsupported layouts return False without changing either cache.
+    """
+    n = slots.numel()
+    if not (
+        HAS_TRITON
+        and 0 < n <= 96
+        and payload.device.type == "npu"
+        and all(x.device == payload.device for x in (scales, rope, slots, ring, physical, cache))
+        and payload.dtype == torch.float8_e4m3fn
+        and payload.numel() == n * 512
+        and payload.is_contiguous()
+        and scales.dtype == torch.float32
+        and scales.numel() == n * 4
+        and scales.is_contiguous()
+        and all(
+            x.dtype in (torch.int32, torch.int64) and x.ndim == 1 and x.numel() == n and x.is_contiguous()
+            for x in (slots, physical)
+        )
+        and rope.dtype == ring.dtype == torch.bfloat16
+        and rope.shape == (n, 64)
+        and rope.stride(-1) == 1
+        and ring.ndim == 2
+        and ring.shape[1] == 576
+        and ring.is_contiguous()
+        and cache.ndim == 2
+        and cache.dtype in (torch.int8, torch.uint8, torch.float8_e4m3fn)
+        and cache.is_contiguous()
+        and cache.storage_offset() % 4 == 0
+        and 656 <= cache.shape[1] <= 1168
+        and cache.shape[1] % 4 == 0
+    ):
+        return False
+    _write_window_groups[(n * 6,)](
+        payload.view(torch.uint8),
+        scales,
+        rope,
+        slots,
+        ring,
+        physical,
+        cache.view(torch.uint8),
+        cache.view(torch.bfloat16),
+        cache.view(torch.float32),
+        cache.view(torch.int32),
+        WIDTH=cache.shape[1],
+        ROPE_STRIDE=rope.stride(0),
+        GROUPS=6,
+    )
+    return True
