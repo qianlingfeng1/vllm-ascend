@@ -86,6 +86,102 @@ def _copy_pool_keys(
         tl.store(keys + key_address, values, mask=row[:, None] < num_groups)
 
 
+@triton.jit
+def _read_pool_pages(
+    cache,
+    block_table,
+    keys,
+    end_group,
+    ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TILE: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    SPLITS: tl.constexpr,
+    ZERO: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    # Only end is dynamic. No page beyond the live prefix is dereferenced.
+    end = tl.minimum(tl.maximum(tl.load(end_group), 0), CAPACITY).to(tl.int32)
+    full = end // TILE
+    offsets = tl.arange(0, TILE * 4)[:, None] * ROW + tl.arange(0, 32)[None, :]
+    out = tl.arange(0, TILE * 128)
+    for i in range(pid, full, SPLITS):
+        if BLOCK == 512:
+            # A 512-token physical page contains four 32-group tiles.
+            block = tl.load(block_table + i // 4).to(tl.int64)
+            first = (block * BLOCK + (i % 4) * (TILE * 4)) * ROW + (ROW - 32)
+        else:
+            block = tl.load(block_table + i).to(tl.int64)
+            first = block * BLOCK * ROW + (ROW - 32)
+        data = tl.load(cache + first + offsets)
+        tl.store(keys + i * (TILE * 128) + out, tl.reshape(data, (TILE * 128,)).to(tl.float32))
+
+    # One incomplete tile. The full physical page exists, but the last
+    # groups may contain stale bytes. Always write +0 to their destinations.
+    if (pid == 0) & (end % TILE != 0):
+        if BLOCK == 512:
+            last = tl.load(block_table + full // 4).to(tl.int64)
+            ptr = (last * BLOCK + (full % 4) * (TILE * 4)) * ROW + (ROW - 32)
+        else:
+            last = tl.load(block_table + full).to(tl.int64)
+            ptr = last * BLOCK * ROW + (ROW - 32)
+        tail = tl.reshape(tl.load(cache + ptr + offsets), (TILE * 128,))
+        valid = out < (end % TILE) * 128
+        tl.store(keys + full * (TILE * 128) + out, tl.where(valid, tail.to(tl.float32), 0.0))
+
+    # Coalesce the much longer all-zero suffix into contiguous transfers.
+    start = tl.cdiv(end, TILE) * TILE
+    tiles = (CAPACITY - start) // ZERO
+    zero = tl.arange(0, ZERO * 128)
+    for j in range(pid, tiles, SPLITS):
+        tl.store(keys + (start + j * ZERO) * 128 + zero, 0.0)
+    rest = start + tiles * ZERO + pid * TILE
+    if rest < CAPACITY:
+        tl.store(keys + rest * 128 + out, 0.0)
+
+
+def _supports_pool_page_read(cache, table, keys, first_group, block_size, ratio, end, c8_pages):
+    return (
+        type(first_group) is int
+        and first_group == 0
+        and ratio == 4
+        and block_size in (64, 128, 512)
+        and c8_pages is None
+        and cache.device.type == "npu"
+        and cache.dtype == torch.bfloat16
+        and cache.ndim == 2
+        and cache.is_contiguous()
+        and cache.shape[0] % block_size == 0
+        and cache.shape[1] >= 32
+        and keys.ndim == 2
+        and keys.shape[1] == 128
+        and keys.dtype == torch.bfloat16
+        and keys.is_contiguous()
+        and keys.shape[0] % (block_size // 4) == 0
+        and keys.numel() < 2**31
+        and table.ndim == 1
+        and table.is_contiguous()
+        and table.dtype in (torch.int32, torch.int64)
+        and table.numel() * (block_size // 4) >= keys.shape[0]
+        and isinstance(end, torch.Tensor)
+        and end.numel() == 1
+        and end.dtype in (torch.int32, torch.int64)
+        and cache.device == keys.device == table.device == end.device
+    )
+
+
+def _read_pool_prefix(cache, table, keys, block_size, end):
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    # Limit the BF16 to FP32 conversion tile to fit the vector core UB.
+    tile = min(block_size // 4, 32)
+    splits = min(get_vectorcore_num(), keys.shape[0] // tile)
+    _read_pool_pages[(splits,)](
+        cache, table, keys, end, cache.shape[1], block_size, tile, keys.shape[0], splits, 128, num_warps=1
+    )
+
+
 def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, write, end_group=None, c8_pages=None):
     # The rounded E4M3 values have power-of-two row scales and fit exactly in BF16.
     cache = cache.view(torch.bfloat16)
@@ -94,6 +190,9 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
     # Larger read tiles reduce long-pool scheduling overhead without changing
     # values or page-write ordering. Keep small reads and other devices unchanged.
     if not write and keys.shape[0] >= _MIN_TILED_READ_GROUPS and is_950():
+        if _supports_pool_page_read(cache, block_table, keys, first_group, block_size, ratio, end_group, c8_pages):
+            _read_pool_prefix(cache, block_table, keys, block_size, end_group)
+            return
         groups_per_program = _READ_GROUPS_PER_PROGRAM
     _copy_pool_keys[(triton.cdiv(keys.shape[0], groups_per_program),)](
         cache,

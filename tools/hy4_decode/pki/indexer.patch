@@ -1,0 +1,483 @@
+diff --git a/csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h b/csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h
+--- a/csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h
++++ b/csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h
+@@ -43,7 +43,7 @@
+     RowsHigh,
+     RowTile,
+     PoolTile,
+-    DirectDecode = 14  // 1: PA requests are assigned cyclically from batch records, without a task array
++    DirectDecode = 14  // 1: cyclic PA decode, 2: single-request PA split over 28 resident groups
+ };
+ enum Batch : uint32_t { QueryBase, KeyBase, Rows, Pools, StartToken, Parts, ListStride, ShardPools };
+ enum FastBatch : uint32_t { QueryLow, QueryHigh, PoolLow, PoolHigh, FastRows, FastPools, FastStart, Splits };
+@@ -75,6 +75,11 @@
+ constexpr uint32_t WaveParts = PrefillRowLimit + 1, WaveRows = WaveParts + 1;
+ constexpr uint32_t MaxWaveParts = 8, WaveListWords = 2 * Slots;
+ constexpr uint32_t ShardAlignment = 128;
++// Preserve all 32-entry wire offsets, including the [32,16] validation status.
++// Only B1 Q6 PA on the 28-Cube part uses the smaller resident launch.
++constexpr uint32_t SingleGroups = 28, SingleSplit = 2, SingleThreshold = 12288;
++constexpr uint32_t SingleRowWords = SingleGroups * WaveListWords;
++static_assert(SingleGroups < CoreGroups && SingleGroups >= MaxWaveParts, "resident split capacity");
+ constexpr uint32_t WaveMinPools = Slots + ShardAlignment;  // one alignment tile beyond the retained list
+ constexpr uint32_t SkewContextRatio = 12;                  // context/query cutoff for lightly loaded last waves
+ constexpr uint32_t DecodeRowLimit = HeaderWords - 1;       // zero means unspecified Q stride
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_storage.h b/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_storage.h
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_storage.h
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_storage.h
+@@ -170,7 +170,7 @@
+ // Merges start after SyncAll: the entire FIX/selector arena is dead.
+ template <bool Raw>
+ struct MergeLayout {
+-    static constexpr uint32_t pools = Raw ? plan::RawPoolsPerRow : plan::MaxWaveParts * plan::Slots;
++    static constexpr uint32_t pools = Raw ? plan::RawPoolsPerRow : plan::SingleGroups * plan::Slots;
+     using Keys = Region<uint16_t, 0, pools>;
+     using Ids = Region<uint16_t, Keys::end, pools>;
+     using List = Region<uint16_t, Raw ? Keys::end : Ids::end, pools>;
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_tiling.h b/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_tiling.h
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_tiling.h
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_tiling.h
+@@ -2,4 +2,5 @@
+ #include <stdint.h>
+ struct PkiTiling {
+     uint32_t batches, rows, pages, width, capacity, heads, block, mode, topk, general, emptyKey;
++    uint32_t launchGroups, canSync;
+ };
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp b/csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp
+@@ -35,20 +35,26 @@
+     // BSND storage may include padding; the device plan checks the active rows.
+     const bool decode = mode == wire::DecodeMode && s >= wire::DecodeRows;
+     const bool fast = h == wire::FastHeads && top == wire::FastTokens && (prefill || decode);
++    auto platformInfo = ctx->GetPlatformInfo();
++    if (!platformInfo) return ge::GRAPH_FAILED;
++    platform_ascendc::PlatformAscendC platform(platformInfo);
++    const uint32_t cubes = platform.GetCoreNumAic(), vectors = platform.GetCoreNumAiv();
++    const bool single = fast && decode && b == 1 && s == wire::DecodeRows &&
++                        cubes == wire::SingleGroups && vectors >= wire::SingleGroups * wire::VectorLanesPerCore;
++    const uint32_t groups = single ? wire::SingleGroups : wire::CoreGroups;
++    const bool canSync = cubes >= groups && vectors >= groups * wire::VectorLanesPerCore;
+     *data = {uint32_t(batch), uint32_t(s),    uint32_t(n),   uint32_t(c),     uint32_t(pa ? c * p : p), uint32_t(h),
+-             uint32_t(p),     uint32_t(mode), uint32_t(top), uint32_t(!fast), uint32_t(emptyKey)};
+-    ctx->SetBlockDim(wire::CoreGroups);
++             uint32_t(p),     uint32_t(mode), uint32_t(top), uint32_t(!fast), uint32_t(emptyKey), groups, uint32_t(canSync)};
++    ctx->SetBlockDim(groups);
+     ctx->SetTilingKey(fast ? 0 : 1);
+     // B6/B7 fit all four lists in the output row and need only system workspace for SyncAll.
+     const bool inRowOnly = b >= wire::MinShardBatch && b < wire::DecodeBatch;
+-    if (!fast || (decode && !inRowOnly && b != wire::DecodeBatch && b != wire::LargeBatch)) {
++    if (!fast || (decode && !single && !inRowOnly && b != wire::DecodeBatch && b != wire::LargeBatch)) {
+         ctx->GetWorkspaceSizes(1)[0] = 0;
+         return ge::GRAPH_SUCCESS;
+     }
+-    auto platformInfo = ctx->GetPlatformInfo();
+-    if (!platformInfo) return ge::GRAPH_FAILED;
+-    platform_ascendc::PlatformAscendC platform(platformInfo);
+-    const auto rawKeyBytes = inRowOnly ? 0 : b * wire::DecodeRows * wire::RawPoolsPerRow * sizeof(uint16_t);
++    const auto rowWords = single ? wire::SingleRowWords : wire::RawPoolsPerRow;
++    const auto rawKeyBytes = inRowOnly ? 0 : b * wire::DecodeRows * rowWords * sizeof(uint16_t);
+     ctx->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize() + (pa ? rawKeyBytes : wire::WaveScratchBytes);
+     return ge::GRAPH_SUCCESS;
+ }
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp b/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp
+@@ -488,11 +488,26 @@
+     }
+ }
+
++// Optional private extension for fast B1 Q6 PA on 28 resident groups.
++// It occupies a whole aligned block between the policies and the task table.
++// Unmodified P253 native metadata leaves the block zero.
++constexpr uint32_t MaskWord = 120, MaskTag = 0x48594D00, MaskRows = (1u << wire::DecodeRows) - 1;
++static_assert(wire::DecodeRows == 6 && wire::HeaderWords + wire::BatchWords <= MaskWord &&
++                  wire::DecodeCapacity < MaskWord && wire::WaveRows < MaskWord &&
++                  MaskWord % 8 == 0 && MaskWord + 8 <= wire::TaskBase && MaskWord + 8 <= wire::FullCapacity,
++              "B1 fast PA mask must not alias the header, batch, policy, capacity or tasks");
++__aicore__ inline uint32_t RowMask(__gm__ uint32_t* plan)
++{
++    const uint32_t tag = plan[MaskWord];
++    return (tag & ~MaskRows) == MaskTag ? tag & MaskRows : 0;
++}
++
+ template <uint32_t Rows, bool Long = false>
+ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<float> ks, __gm__ int32_t* pages,
+                               uint32_t end, uint32_t t, GlobalTensor<int32_t> out, __gm__ uint16_t* partial = nullptr,
+                               uint32_t origin = 0, __gm__ uint16_t* raw = nullptr, uint32_t page = wire::PagePools,
+-                              uint32_t listPitch = storage::RowWords, bool relative = false)
++                              uint32_t listPitch = storage::RowWords, bool relative = false,
++                              uint32_t masked = 0)
+ {
+     // Long reserves a prefix before every row. Only prefill uses contiguous
+     // scale prefetch; direct and split decode share the PA prefetch.
+@@ -729,8 +744,12 @@
+                             Widen511(winners + wire::Slots, result);
+                             PipeBarrier<PIPE_V>();
+                         }
+-                        Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
+-                               reinterpret_cast<__ubuf__ int32_t*>(result), 2044, 4 * history, 2045 + (t + i) % 4);
++                        if (fullDecode && (masked & (1u << i))) {
++                            Duplicate(dst, int32_t(-1), wire::FastTokens);
++                        } else {
++                            Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
++                                   reinterpret_cast<__ubuf__ int32_t*>(result), 2044, 4 * history, 2045 + (t + i) % 4);
++                        }
+                         Fence<HardEvent::V_MTE3>();
+                         DataCopy(out[i * 2048], dst, 2048);
+                         Fence<HardEvent::MTE3_V>();
+@@ -758,8 +777,12 @@
+             }
+             PipeBarrier<PIPE_V>();
+             uint32_t n = history < wire::Slots ? history : wire::Slots - 1;
+-            Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
+-                   reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()), 4 * n, 4 * history, 4 * n + 1 + (t + i) % 4);
++            if (fullDecode && (masked & (1u << i))) {
++                Duplicate(dst, int32_t(-1), wire::FastTokens);
++            } else {
++                Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
++                       reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()), 4 * n, 4 * history, 4 * n + 1 + (t + i) % 4);
++            }
+             Fence<HardEvent::V_MTE3>();
+             DataCopy(out[i * wire::FastTokens], dst, wire::FastTokens);
+             Fence<HardEvent::MTE3_V>();
+@@ -772,7 +795,11 @@
+     }
+     // Empty histories are skipped in the selection loop, including end == 0.
+     for (uint32_t i = 0; i < Rows && t + i < wire::PoolTokens; ++i) {
+-        CurrentPrefix(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()), t + i + 1);
++        if (fullDecode && (masked & (1u << i))) {
++            Duplicate(dst, int32_t(-1), wire::FastTokens);
++        } else {
++            CurrentPrefix(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()), t + i + 1);
++        }
+         Fence<HardEvent::V_MTE3>();
+         DataCopy(out[i * wire::FastTokens], dst, wire::FastTokens);
+         Fence<HardEvent::MTE3_V>();
+@@ -814,7 +841,7 @@
+ }
+
+ __aicore__ inline bool MergeShards(__gm__ uint16_t* partial, GlobalTensor<int32_t> out, uint32_t t, uint32_t parts,
+-                                   uint32_t relativeStride)
++                                   uint32_t relativeStride, bool masked)
+ {
+     GlobalTensor<uint16_t> src;
+     src.SetGlobalBuffer(partial);
+@@ -846,8 +873,12 @@
+     else
+         GatherMerge<false>(values, list, result, 0);
+     PipeBarrier<PIPE_V>();
+-    Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
+-           reinterpret_cast<__ubuf__ int32_t*>(wide.GetPhyAddr()), 2044, t / 4 * 4, 2045 + t % 4);
++    if (masked) {
++        Duplicate(dst, int32_t(-1), wire::FastTokens);
++    } else {
++        Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
++               reinterpret_cast<__ubuf__ int32_t*>(wide.GetPhyAddr()), 2044, t / 4 * 4, 2045 + t % 4);
++    }
+     Fence<HardEvent::V_MTE3>();
+     // Carry511 clears the final key. Read the DMA copy after vector work
+     // so the error check doesn't stall threshold selection.
+@@ -946,8 +977,12 @@
+             Cube<3>(q[uint64_t(row) * wire::FastHeads * storage::Dimension], k, pages, end, 0, t.block);
+         } else {
+             const uint32_t sub = 3 * GetSubBlockIdx(), a = (row + sub) * wire::FastHeads;
++            uint32_t masked = 0;
++            if (t.launchGroups == wire::SingleGroups && t.batches == 1 && t.rows == wire::DecodeRows)
++                masked = RowMask(batches - wire::HeaderWords) >> sub;
+             Vector<3, true>(weights + a, qs + a, ks, pages, end, start + sub,
+-                            out[uint64_t(row + sub) * wire::FastTokens], nullptr, 0, nullptr, t.block);
++                            out[uint64_t(row + sub) * wire::FastTokens], nullptr, 0, nullptr, t.block,
++                            storage::RowWords, false, masked);
+         }
+         if (b + wire::CoreGroups < t.batches) {
+             // Cube has consumed both releases from both AIVs. Acknowledge
+@@ -978,6 +1013,14 @@
+         if (!GetSubBlockIdx()) {
+ #pragma unroll
+             for (uint32_t i = 0; i < 8; ++i) reinterpret_cast<__gm__ uint64_t*>(slot)[i] = 0;
++            // The validation tensor keeps its original ABI. Clear rows 28..31
++            // from groups 0..3 even on a short direct request or error path.
++            if (t.launchGroups == wire::SingleGroups &&
++                GetBlockIdx() / GetTaskRation() < wire::CoreGroups - wire::SingleGroups) {
++#pragma unroll
++                for (uint32_t i = 0; i < 8; ++i)
++                    reinterpret_cast<__gm__ uint64_t*>(slot + 16 * wire::SingleGroups)[i] = 0;
++            }
+         }
+     }
+     if (TILING_KEY_IS(1)) {
+@@ -987,14 +1030,20 @@
+     if (!TILING_KEY_IS(0)) return;
+     const bool pa = t.mode & wire::ModePaged, direct = header[wire::DirectDecode] == 1;
+     const bool largeBatch = t.batches == wire::LargeBatch;
+-    const bool shardBatch = t.batches >= wire::MinShardBatch && t.batches <= wire::DecodeBatch;
+-    const bool sixRows = header[wire::RowTile] == wire::DecodeRows && header[wire::Cores] == wire::CoreGroups;
+-    const bool split = sixRows && header[wire::Tasks] == wire::CoreGroups && (shardBatch || largeBatch);
++    const bool single = pa && t.launchGroups == wire::SingleGroups && t.batches == 1 &&
++                        t.rows == wire::DecodeRows && header[wire::DirectDecode] == wire::SingleSplit &&
++                        header[wire::HeaderWords + wire::Splits] >= 2 &&
++                        header[wire::HeaderWords + wire::Splits] <= wire::SingleGroups;
++    const uint32_t groups = single ? wire::SingleGroups : wire::CoreGroups;
++    const bool shardBatch = single || (t.batches >= wire::MinShardBatch && t.batches <= wire::DecodeBatch);
++    const bool sixRows = header[wire::RowTile] == wire::DecodeRows && header[wire::Cores] == groups;
++    const bool split = sixRows && header[wire::Tasks] == groups && (shardBatch || largeBatch);
+     const bool compact = t.batches == wire::DecodeBatch && header[wire::RowTile] == wire::DecodeTile &&
+                          header[wire::Cores] == wire::DecodeCores;
+     const bool decode = direct ? (sixRows && header[wire::Tasks] == t.batches) : (split || compact);
+     if (header[wire::Version] != wire::FastVersion || header[wire::Status] || header[wire::Batches] != t.batches ||
+-        header[wire::DirectDecode] > 1 || pki_general::FastPaged(header) != pa ||
++        (header[wire::DirectDecode] > 1 && !single) || pki_general::FastPaged(header) != pa ||
++        (!t.canSync && (pa ? (!direct && split) : header[wire::WaveParts] != 0)) ||
+         (pa ? !decode
+             : (header[wire::PrefillTag] != wire::DynamicTag ||
+                header[wire::RowTile] > wire::MaxLaunchesPerTask * wire::LaunchRows)) ||
+@@ -1037,10 +1086,11 @@
+     if (pa && split) {
+         // B6/B7 leave gaps after short requests and at the end of the wave.
+         // Skip their task reads but keep both AIVs on the common barrier path.
+-        const uint32_t owner = core / storage::LocalShards;
++        const uint32_t slots = single ? wire::SingleGroups : storage::LocalShards;
++        const uint32_t owner = core / slots;
+         const bool assigned =
+             t.batches >= wire::DecodeBatch ||
+-            (owner < t.batches && core % storage::LocalShards < batches[owner * wire::BatchWords + wire::Splits]);
++            (owner < t.batches && core % slots < batches[owner * wire::BatchWords + wire::Splits]);
+         uint32_t batchId = 0, stride = 0, lo = 0, hi = 0, parts = 0, mergeRow = UINT32_MAX, shard = 0;
+         bool rawKeys = false;
+         if (assigned) {
+@@ -1104,8 +1154,8 @@
+             // Up to four lists fit in a physical output row. The workspace
+             // instead reserves exactly six logical rows per request, even
+             // for padded Q. All offsets below are relative to this request.
+-            constexpr uint32_t extendedPitch = wire::MaxWaveParts * wire::WaveListWords;
+-            static_assert(extendedPitch <= wire::RawPoolsPerRow, "workspace row");
++            const uint32_t extendedPitch = single ? wire::SingleRowWords : wire::MaxWaveParts * wire::WaveListWords;
++            static_assert(wire::MaxWaveParts * wire::WaveListWords <= wire::RawPoolsPerRow, "workspace row");
+             const bool extended = parts > storage::LocalShards && !rawKeys;
+             __gm__ uint16_t* requestSpace = nullptr;
+             if (rawKeys || extended)
+@@ -1141,9 +1191,10 @@
+             for (; (active || failed) && mergeRow < 6; mergeRow += parts * wire::DecodeTile) {
+                 uint32_t r = mergeRow + GetSubBlockIdx();
+                 auto partial = scratch + r * listPitch;
++                const bool masked = single && (RowMask(header) & (1u << r));
+                 bool good =
+                     raw ? MergeRaw(raw + r * wire::RawPoolsPerRow, out[(row + r) * 2048], start + r, stride, parts)
+-                        : MergeShards(partial, out[(row + r) * 2048], start + r, parts, relative ? stride : 0);
++                        : MergeShards(partial, out[(row + r) * 2048], start + r, parts, relative ? stride : 0, masked);
+                 if (!good) PageError(slot, indices, row + mergeRow, 2);
+                 // B16 reuses the merge arena for a second row. Drain the previous
+                 // vector reads and output DMA before MTE2 replaces its inputs.
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer_general.h b/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer_general.h
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer_general.h
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer_general.h
+@@ -211,7 +211,7 @@
+ // direct capacity is after all batch records, including for B1 and B16.
+ __aicore__ inline bool FastPaged(__gm__ uint32_t* plan)
+ {
+-    return plan[wire::Batches] != 1 || plan[wire::DirectDecode] == 1;
++    return plan[wire::Batches] != 1 || plan[wire::DirectDecode] != 0;
+ }
+
+ template <class T>
+@@ -282,6 +282,8 @@
+     uint32_t advance = plan[wire::RowAdvance];
+     bool pair = advance == 2 * wire::CoreGroups;
+     valid &= advance == wire::CoreGroups || (pair && !packed && !pa && !(t.rows & 1) && t.heads <= wire::MaxPairHeads);
++    // A nonresident general split cannot legally join SyncAll.
++    valid &= !plan[wire::NeedsMerge] || t.canSync;
+     Selector sel;
+     if (!valid) {
+         // No executable plan: poison output only, never schedule compute.
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/include/pool_key_indexer_metadata_scheduler.h b/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/include/pool_key_indexer_metadata_scheduler.h
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/include/pool_key_indexer_metadata_scheduler.h
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/include/pool_key_indexer_metadata_scheduler.h
+@@ -124,6 +124,34 @@
+                 parts > 1 && s * pki_plan::DecodeTile < pki_plan::DecodeRows ? s * pki_plan::DecodeTile : UINT32_MAX;
+             dst[pki_plan::ShardId] = s;
+         }
++    }
++}
++
++// A single long PA request. Aligned contiguous partitions preserve the
++// stable order of ties. Even row zero must have at least 511 real candidates
++// in every list. Round down if a rounded-up stride would starve the last list.
++template <class BatchPtr, class WordPtr>
++PKI_INLINE void ScheduleSingle(BatchPtr batch, WordPtr tasks)
++{
++    const uint32_t shortest = History(batch->start);
++    const uint32_t end = History(batch->start + pki_plan::DecodeRows - 1);
++    const uint32_t parts = Min(pki_plan::SingleGroups, shortest / pki_plan::Slots);
++    const uint32_t align = pki_plan::ShardAlignment;
++    uint32_t stride = CeilDiv(end, parts * align) * align;
++    if (shortest < (parts - 1) * stride + pki_plan::Slots - 1)
++        stride = (shortest / (parts * align)) * align;
++    batch->splits = parts;
++    for (uint32_t i = 0; i < parts; ++i) {
++        auto dst = tasks + i * pki_plan::TaskWords;
++        dst[pki_plan::Request] = 0;
++        dst[pki_plan::RawKeys] = 0;
++        dst[pki_plan::PoolStride] = stride;
++        dst[pki_plan::ShardBegin] = i * stride;
++        dst[pki_plan::ShardEnd] = i + 1 == parts ? end : (i + 1) * stride;
++        dst[pki_plan::Shards] = parts;
++        dst[pki_plan::MergeRow] = i * pki_plan::DecodeTile < pki_plan::DecodeRows
++                                      ? i * pki_plan::DecodeTile : UINT32_MAX;
++        dst[pki_plan::ShardId] = i;
+     }
+ }
+
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_host/pool_key_indexer_metadata_host.cpp b/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_host/pool_key_indexer_metadata_host.cpp
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_host/pool_key_indexer_metadata_host.cpp
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_host/pool_key_indexer_metadata_host.cpp
+@@ -1,4 +1,5 @@
+ #include "register/op_def_registry.h"
++#include "tiling/platform/platform_ascendc.h"
+ #include "pool_key_indexer_metadata_tiling.h"
+ #include "../../common/pool_key_indexer_plan.h"
+ namespace wire = pki_plan;
+@@ -39,7 +40,16 @@
+         else if (dtype != ge::DT_INT32)
+             return ge::GRAPH_FAILED;
+     }
+-    const uint32_t cores = s.GetDim(0) == wire::DecodeBatch ? wire::DecodeCores : wire::CoreGroups;
++    uint32_t cores = s.GetDim(0) == wire::DecodeBatch ? wire::DecodeCores : wire::CoreGroups;
++    if (s.GetDim(0) == 1 && *rows == wire::DecodeRows && (*mask & wire::Paged) &&
++        !(*mask & (wire::General | wire::Packed))) {
++        auto info = ctx->GetPlatformInfo();
++        if (!info) return ge::GRAPH_FAILED;
++        platform_ascendc::PlatformAscendC platform(info);
++        if (platform.GetCoreNumAic() == wire::SingleGroups &&
++            platform.GetCoreNumAiv() >= wire::SingleGroups * wire::VectorLanesPerCore)
++            cores = wire::SingleGroups;
++    }
+     *data = {static_cast<uint32_t>(s.GetDim(0)), cores, static_cast<uint32_t>(*rows), static_cast<uint32_t>(*cap),
+              static_cast<uint32_t>(*mask),       wide};
+     ctx->SetBlockDim(1);
+diff --git a/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp b/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp
+--- a/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp
++++ b/csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp
+@@ -260,6 +260,16 @@
+         h->status = pki::Ready;
+         return;
+     }
++    if (cores == wire::SingleGroups && batchCount == 1 && longest >= wire::SingleThreshold) {
++        h->tasks = cores;
++        h->qTile = wire::DecodeRows;
++        words[wire::DecodeRowLimit] = wire::DecodeRows;
++        words[wire::DirectDecode] = wire::SingleSplit;
++        words[wire::DecodeCapacity] = encodedLimit;
++        pki::ScheduleSingle(b, tasks);
++        h->status = pki::Ready;
++        return;
++    }
+     const bool large = batchCount == wire::LargeBatch;
+     words[wire::DecodeRowLimit] = (t.mask & wire::UnknownRows) ? 0 : t.rows;
+     const bool legacy = (batchCount == wire::DecodeBatch || large) && longest <= wire::LegacyMaxPools;
+diff --git a/csrc/recipes/pool_key_indexer.json b/csrc/recipes/pool_key_indexer.json
+--- a/csrc/recipes/pool_key_indexer.json
++++ b/csrc/recipes/pool_key_indexer.json
+@@ -9,14 +9,14 @@
+     "source": {
+       "language": "ascendc",
+       "locator": "csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp",
+-      "digest": "3647d512bc6163fa0cfdc6874a98e40e82db3c32fd98344f0ad1cde86c2fcded",
++      "digest": "7d75f6ddb71a89c349f63050d9ff3ac03eb8c47c1acbaaeddacae6f125507a61",
+       "schema_version": 1
+     },
+     "sources": [
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp",
+-        "digest": "3647d512bc6163fa0cfdc6874a98e40e82db3c32fd98344f0ad1cde86c2fcded",
++        "digest": "7d75f6ddb71a89c349f63050d9ff3ac03eb8c47c1acbaaeddacae6f125507a61",
+         "schema_version": 1
+       }
+     ],
+@@ -24,25 +24,25 @@
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_storage.h",
+-        "digest": "0c6631d2e95f8c3c2457c7f78d01cc87ca42da7d0d1d9d3b13c340ce54e25ba6",
++        "digest": "34a4a3f402d3f0d5e798f5fe35f884b03eb2dfa4394f921f14aecc3247809a03",
+         "schema_version": 1
+       },
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_tiling.h",
+-        "digest": "b9e72333c1a0a19942512604fafda13f54ffdd087e9747d6a26c11f290226c15",
++        "digest": "fbf6119a966bff381f5750fcccce480ff9be9d1349ed3cc0e36f04f22a8761a4",
+         "schema_version": 1
+       },
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer_general.h",
+-        "digest": "b967dbeab6e730a805c8a121750a1eb3801bcf26994d7390a1ff940c21a7b742",
++        "digest": "48011d035a2088129aed520f3165fb96ac6958322988c076e56f95010b0a8d80",
+         "schema_version": 1
+       },
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h",
+-        "digest": "bea283fbaf9c3144bb87c03a5f39f92588e033f55b7506c96aa29059c46a196f",
++        "digest": "3e20e6ad43c3354985f8254cb6f2f57cd6dfdf49f814534e2dd8117efc039e60",
+         "schema_version": 1
+       }
+     ],
+@@ -73,7 +73,7 @@
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp",
+-        "digest": "13af000dedbf27ed0e73919f07be05f70d9ce52a598ef21ce4f0bca9ae9f55f9",
++        "digest": "8e25fca4b8e6db2cc114e006ad32624b5dc8977d808d4e07366ef18c5206d6a6",
+         "schema_version": 1
+       }
+     ],
+diff --git a/csrc/recipes/pool_key_indexer_metadata.json b/csrc/recipes/pool_key_indexer_metadata.json
+--- a/csrc/recipes/pool_key_indexer_metadata.json
++++ b/csrc/recipes/pool_key_indexer_metadata.json
+@@ -9,14 +9,14 @@
+     "source": {
+       "language": "ascendc",
+       "locator": "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp",
+-      "digest": "8a924ce4e32c8152ec68ef45da0c75aa2c08e20d32efdb7ab6fc96c75388448c",
++      "digest": "36dc106b4612cff2c0ebad2c971f7ba9278fce47ab99a8a10855ebb6de4e65d5",
+       "schema_version": 1
+     },
+     "sources": [
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp",
+-        "digest": "8a924ce4e32c8152ec68ef45da0c75aa2c08e20d32efdb7ab6fc96c75388448c",
++        "digest": "36dc106b4612cff2c0ebad2c971f7ba9278fce47ab99a8a10855ebb6de4e65d5",
+         "schema_version": 1
+       }
+     ],
+@@ -24,7 +24,7 @@
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/include/pool_key_indexer_metadata_scheduler.h",
+-        "digest": "b897cc9763648a2988e1c27995140387312c3320c3097ab2d933474fb0dc511e",
++        "digest": "f864fbdd6aefe6951531066184652ec1aaa7a736d112583e1c65e1ffc705b127",
+         "schema_version": 1
+       },
+       {
+@@ -36,7 +36,7 @@
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h",
+-        "digest": "bea283fbaf9c3144bb87c03a5f39f92588e033f55b7506c96aa29059c46a196f",
++        "digest": "3e20e6ad43c3354985f8254cb6f2f57cd6dfdf49f814534e2dd8117efc039e60",
+         "schema_version": 1
+       }
+     ],
+@@ -64,7 +64,7 @@
+       {
+         "language": "ascendc",
+         "locator": "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_host/pool_key_indexer_metadata_host.cpp",
+-        "digest": "134cd7dde5ebcd35e28140d961023e18cd75fe5931448db7bf36f6dacd78c9d4",
++        "digest": "dade93ea5d5b1b6dffaee2e379e8d3db36b5a850e9457a6eaa7c028b99df350f",
+         "schema_version": 1
+       }
+     ],

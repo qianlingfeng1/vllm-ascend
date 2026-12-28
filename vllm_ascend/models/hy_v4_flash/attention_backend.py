@@ -296,6 +296,8 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if full_graph:
+            if defer_value and query.shape[0] != out.shape[0]:
+                out.zero_()
             pending = _forward_decode_graph(
                 layer,
                 meta,
@@ -1163,6 +1165,9 @@ def _forward_decode_graph(
         out[:num_tokens].masked_fill_(plan.write_slots[:, None] < 0, 0)
         logger.info_once("HYV4 Flash uses public FlashMLA BAND attention with a persistent decode cache.")
         return
+
+    if defer_value and layer.indexer is None:
+        out.zero_()
     geometry = {}
     if layer.use_pd_decode:
         # Cache only read-only tensors within this forward and stream.
@@ -1341,6 +1346,8 @@ def _forward_decode_graph(
     )
     if batch_sparse:
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
+    elif defer_value and layer.indexer is not None:
+        out.zero_()
     refresh = getattr(layer, "pool_refresh", None)
     if refresh is not None and layer.decode_index_pages is not None:
         from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
@@ -1434,6 +1441,7 @@ def _forward_decode_graph(
                         ratio=ratio,
                         budget=budget,
                         use_pki=use_pki,
+                        fuse_pa_rows=use_pki,
                     )
                     geometry[state_key] = state
                 options = {"scales": page_scales, "selection_state": state}

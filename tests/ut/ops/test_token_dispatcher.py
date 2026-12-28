@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -62,7 +63,7 @@ def build_token_dispatch_input_fixture(
     mc2_mask: torch.Tensor | None = None,
 ) -> MoETokenDispatchInput:
     mxfp_spec = None
-    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP):
+    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP):
         mxfp_spec = MoEMxfpParams(act_quant_type=act_quant_type)
     return MoETokenDispatchInput(
         hidden_states=hidden_states,
@@ -463,6 +464,41 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertTrue(token_dispatch_input.quant.dispatch_with_quant)
         self.assertEqual(kwargs["quant_mode"], 4)
         self.assertEqual(kwargs["y_dtype"], torch.float8_e4m3fn)
+
+    def test_mc2_mx_counts_require_compatible_consumers(self):
+        self.dispatcher._allow_mx_counts = True
+        self.dispatcher.need_shared_expert_args = True
+
+        def fmt(n=6, q=QuantType.W4A8MXFP, mode=None, opt_in=True):
+            x = build_token_dispatch_input_fixture(
+                hidden_states=torch.randn(n, 128, dtype=torch.bfloat16),
+                topk_ids=torch.zeros(n, 1, dtype=torch.int32),
+                topk_weights=torch.ones(n, 1),
+                expert_map=torch.arange(8),
+                quant_type=q,
+                comm_quant_mode=mode,
+                act_quant_type=torch.float8_e4m3fn,
+            )
+            self.assertFalse(x.prefer_mc2_counts)
+            args = self.dispatcher.get_dispatch_mc2_kwargs(replace(x, prefer_mc2_counts=opt_in))
+            return args["expert_token_nums_type"]
+
+        with patch("torch.npu.is_current_stream_capturing", return_value=True):
+            self.assertEqual([fmt(n=n) for n in (0, 1, 6, 12, 13)], [0, 1, 1, 1, 0])
+            self.assertEqual(fmt(opt_in=False), 0)
+            self.assertEqual(fmt(q=QuantType.W8A8MXFP), 0)
+            self.assertEqual(fmt(mode=2), 0)
+            self.dispatcher.set_lora_context(object())
+            self.assertEqual(fmt(), 0)
+            self.dispatcher.set_lora_context(None)
+            self.dispatcher.need_shared_expert_args = False
+            self.assertEqual(fmt(mode=4), 0)
+            self.dispatcher.need_shared_expert_args = True
+            self.dispatcher._allow_mx_counts = False
+            self.assertEqual(fmt(), 0)
+            self.dispatcher._allow_mx_counts = True
+        with patch("torch.npu.is_current_stream_capturing", return_value=False):
+            self.assertEqual(fmt(), 0)
 
     def test_get_dispatch_mc2_kwargs_with_mxfp4_quant(self):
         hidden_states = torch.randn(10, 128)

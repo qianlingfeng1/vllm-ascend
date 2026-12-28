@@ -131,6 +131,9 @@ class Fuse012DFlyDraft(FlashDFlyDraft):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = super().load_weights(weights)
         self.mtp_fusion.pack_gates()
+        from ._df28 import install
+
+        install(self)
         return loaded
 
     def compute_logits(self, hidden_states: torch.Tensor | LocalHeadInputs) -> torch.Tensor:

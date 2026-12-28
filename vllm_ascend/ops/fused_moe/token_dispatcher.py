@@ -61,7 +61,7 @@ _MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
     # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
+    # MC2 grouped-matmul paths default to prefix sums.
     if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
@@ -132,6 +132,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         vllm_config = get_current_vllm_config()
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self._allow_mx_counts = tp_size == 1 and not fused_mc2 and vllm_config.lora_config is None
         mc2_tokens_capacity = get_mc2_tokens_capacity() if fused_mc2 else get_standard_mc2_capacity(tp_size)
         num_tokens_per_tp_rank = mc2_tokens_capacity // tp_size
         # Surface the per-rank capacity for CANN MegaMoe's get_symm_buffer
@@ -186,6 +187,19 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             quant_mode = 0
         self.moe_expert_num = len(expert_map) + global_redundant_expert_num
         expert_token_nums_type = _get_expert_token_nums_type(token_dispatch_input)
+        # Return counts only when every consumer supports this layout.
+        # token_dispatch forwards the actual format to both GMMs and EPLB.
+        if (
+            token_dispatch_input.prefer_mc2_counts
+            and self._allow_mx_counts
+            and self.need_shared_expert_args
+            and quant_mode == 4
+            and token_dispatch_input.quant.quant_type == QuantType.W4A8MXFP
+            and self.lora_context is None
+            and 0 < hidden_states.shape[0] <= 12
+            and torch.npu.is_current_stream_capturing()
+        ):
+            expert_token_nums_type = EXPERT_TOKEN_NUMS_TYPE_COUNT
         kwargs_mc2 = {
             "x": hidden_states,
             "expert_ids": topk_ids,

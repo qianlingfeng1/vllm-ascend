@@ -120,6 +120,22 @@ def window_plan(layer, meta, num_tokens, device):
     )
     shared = get_forward_context().additional_kwargs.setdefault("hy4_flashmla_window", {})
     plan = shared.get(key)
+    if (
+        plan is None
+        and (batch, queries, num_tokens, page, ring_pages, layer.window, layer.local_heads) == (1, 6, 6, 128, 6, 512, 64)
+        and getattr(layer, "decode_data_fusions", False)
+        and torch.npu.is_current_stream_capturing()
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.window_plan28 import make_q6_plan
+
+        parts = make_q6_plan(
+            meta.decode_seq_lens, requests, meta.slot_mapping, getattr(meta, "flashmla_seed_flags", None)
+        )
+        if parts is not None:
+            from logging import getLogger
+
+            plan = shared[key] = WindowPlan(*parts)
+            getLogger(__name__).info("HY4 SWA Q6 WindowPlan selected on 9572, history tile 128")
     if plan is None:
         live = (meta.slot_mapping[:num_tokens].view(batch, queries) >= 0) & (requests[:, None] >= 0)
         lengths = meta.decode_seq_lens.to(torch.int64)

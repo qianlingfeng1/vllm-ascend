@@ -378,21 +378,6 @@ class FlashIndexPool(nn.Module):
         decode_factor_cache=None,
     ):
         query, weight = self.project_queries(hidden, q_c) if projected is None else projected
-        if (
-            full_graph
-            and shared_positions is None
-            and decode_factor_cache is not None
-            and self.rope_dim == 64
-            and HAS_TRITON
-            and query.device.type == "npu"
-            and is_950()
-            and is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-            and torch.npu.is_current_stream_capturing()
-        ):
-            cos, sin = self._get_position_factors(positions, True, True, decode_factor_cache)
-            encoded = encode_indexpool_fp8_ops.try_encode_rotated_queries(query, cos, sin)
-            if encoded is not None:
-                return encoded, weight
         rotated = self.rotate(
             query,
             positions,
@@ -1244,6 +1229,18 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and value.shape[-1] % 64 == 0
         )
 
+    @staticmethod
+    def _covers_output(meta, rows: int) -> bool:
+        # No device read here. Only accept a dense rectangular graph descriptor.
+        # Padding and inactive rows still follow the original attention masks.
+        if meta is None or meta.decode_seq_lens is None or rows <= 0 or any(meta.prefill_reqs):
+            return False
+        batch = meta.decode_seq_lens.shape[0]
+        if not batch or rows % batch:
+            return False
+        width = rows // batch
+        return meta.query_start_loc == tuple(range(0, rows + 1, width))
+
     def _can_defer_value_projection(self, value: torch.Tensor) -> bool:
         # The direct MX method consumes an already-rounded BF16 sigmoid.
         # Keep the existing logits-consuming gate fusion on its own path.
@@ -1283,7 +1280,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return value * gate
 
     def _project_output_gate(self, hidden_states: torch.Tensor, fuse_gate: bool) -> torch.Tensor:
-        logits = self.linear_gate(hidden_states)[0]
+        state = getattr(self, "_swagate28", None)
+        logits = None
+        if state is not None and not fuse_gate and type(hidden_states) is PreparedLinearInput:
+            from ._swagate28 import project
+
+            logits = project(self, hidden_states, state)
+        if logits is None:
+            logits = self.linear_gate(hidden_states)[0]
         return logits if fuse_gate else logits.sigmoid()
 
     def _rotate_qk(self, positions, q_pe, k_pe):
@@ -1368,7 +1372,42 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         return q_pe, k_pe
 
-    def forward(self, positions, hidden_states):
+    def _can_share_ihc_input(self, hidden):
+        # The only consumers of this activation on a window layer are the
+        # native quantized prolog and linear_gate. IndexPool requires BF16.
+        state = getattr(self, "_hy4_quant_prolog", None)
+        if not (
+            self.use_pd_decode
+            and self.is_window_layer
+            and self.use_flashmla_window
+            and self.indexer is None
+            and not self.sequence_parallel_output
+            and (self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate)
+            and isinstance(state, dict)
+            and "slots" in state
+            and hidden.device.type == "npu"
+            and hidden.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and hidden.shape[1] == 3072
+            and 0 < hidden.shape[0] <= min(12, state["slots"].numel())
+            and torch.npu.is_current_stream_capturing()
+        ):
+            return False
+        gate = self.linear_gate
+        if any(getattr(m, key, None) for m in (self, gate) for key in ("_forward_hooks", "_forward_pre_hooks")):
+            return False
+        scheme = getattr(getattr(gate, "quant_method", None), "quant_method", None)
+        if isinstance(scheme, AscendFp8BlockLinearMethod):
+            scheme = scheme.mxfp8_method if scheme.use_mxfp8 else None
+        return (
+            isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
+            and scheme.group_size == 32
+            and scheme.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+            and getattr(gate, "custom_op", None) is None
+            and not any(getattr(gate, "mxfp8_tp_padding", (0, 0)))
+        )
+
+    def forward(self, positions, hidden_states, *, _defer_post_norm=False):
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
         graph_decode = meta is not None and meta.decode_seq_lens is not None
@@ -1379,30 +1418,43 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
+        prepared = hidden_states if isinstance(hidden_states, PreparedLinearInput) else None
+        gate_input = hidden_states
+        if prepared is not None:
+            hidden_states = prepared.quantized
         quant_prolog = getattr(self, "_hy4_quant_prolog", None)
         use_quant_prolog = (
             quant_prolog is not None
             and graph_decode
-            and hidden_states.dtype == torch.bfloat16
+            and (prepared is not None or hidden_states.dtype == torch.bfloat16)
             and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
         )
         if use_quant_prolog:
             from .quant_mla_prolog import project
 
-            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
+            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states, prepared)
             q_c = None
             logger.info_once("HY4 quant prolog active")
             q = q_nope
         else:
             q_a = None
             kv = None
+            sparse_parts = None
+            state = getattr(self, "_sf_input28", None)
+            if state is not None and graph_decode and not full_prefill and prepared is None:
+                from ._sf_input28 import try_project
+
+                result = try_project(self, hidden_states, state)
+                if result is not None:
+                    (q_a, sparse_k, sparse_pe), gate_input = result
+                    sparse_parts = (sparse_k, sparse_pe)
             if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
                 if self._prefill_input_projection is not None:
                     q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
                 elif self._prefill_shared_input_schemes is not None:
                     q_a, kv = self._project_prefill_shared_input(hidden_states)
             q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
-            if kv is None:
+            if kv is None and sparse_parts is None:
                 kv = self.kv_a_proj_with_mqa(hidden_states)[0]
             q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
             if (
@@ -1419,7 +1471,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             ):
                 q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
             else:
-                kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
+                kv_c, k_pe = sparse_parts if sparse_parts is not None else kv.split((self.latent_dim, self.rope_dim), -1)
                 q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
             kv_c = self.kv_a_layernorm(kv_c)
         pending_index = self._start_decode_index_query(meta, hidden_states, q_c, positions) if graph_decode else None
@@ -1437,8 +1489,15 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         if not deferred_window:
             q_pe, k_pe = self._rotate_for_paged(positions, q_pe, k_pe, decode_fusions, use_quant_prolog)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        allocation = q if prepared is not None else hidden_states
+        # A pending V projection has no dependency on the contents of out.
+        # Keep the original initialization when any row can be left unwritten.
+        may_defer = decode_fusions and self._covers_output(meta, out_shape[0])
+        out = allocation.new_empty(out_shape) if full_prefill or may_defer else allocation.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
+        defer_value = decode_fusions and not fuse_gate and self._can_defer_value_projection(out)
+        if may_defer and not defer_value:
+            out.zero_()
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (
             self.overlap_attn_output_gate and (graph_decode or prefill_overlap) and not self.sequence_parallel_output
@@ -1452,10 +1511,32 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             gate_stream = (
                 _prefill_output_gate_stream(hidden_states.device) if prefill_overlap else attention_calculation_stream()
             )
-            gate_stream.wait_stream(main_stream)
-            with npu_stream_switch(gate_stream, enabled=True):
-                hidden_states.record_stream(gate_stream)
-                gate = self._project_output_gate(hidden_states, fuse_gate)
+            from contextlib import nullcontext
+
+            gate_scope = nullcontext(gate_stream)
+            if (
+                pending_index is not None
+                and graph_decode
+                and hidden_states.shape == (6, 3072)
+                and not self.is_window_layer
+                and torch.npu.is_current_stream_capturing()
+                and is_950()
+            ):
+                props = torch.npu.get_device_properties(hidden_states.device)
+                if (props.name, props.cube_core_num, props.vector_core_num) == ("Ascend950DT_9572", 28, 56):
+                    from ._gate28 import gate28
+
+                    gate_scope = gate28(hidden_states.device, main_stream, pending_index[0], gate_stream, (18, 16))
+            with gate_scope as gate_stream:
+                gate_stream.wait_stream(main_stream)
+                with npu_stream_switch(gate_stream, enabled=True):
+                    hidden_states.record_stream(gate_stream)
+                    if prepared is not None:
+                        prepared.scale.record_stream(gate_stream)
+                    elif type(gate_input) is PreparedLinearInput:
+                        gate_input.quantized.record_stream(gate_stream)
+                        gate_input.scale.record_stream(gate_stream)
+                    gate = self._project_output_gate(gate_input, fuse_gate)
 
         out = self._forward_paged(
             hidden_states,
@@ -1468,27 +1549,35 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             out,
             reuse_prefill_output=full_prefill,
             pending_index=pending_index,
-            defer_value=decode_fusions and not fuse_gate and self._can_defer_value_projection(out),
+            defer_value=defer_value,
             deferred_window=deferred_window,
         )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
             gate.record_stream(main_stream)
         else:
-            gate = self._project_output_gate(hidden_states, fuse_gate)
+            gate = self._project_output_gate(gate_input, fuse_gate)
 
-        if isinstance(out, PendingValueProjection):
-            # Gate production may run on another stream. Consume it only
-            # after main_stream.wait_stream above, including on fallback.
-            gated = self._finish_value_projection(out, gate)
-        elif fuse_gate:
-            native_decode = self.native_decode_attention and is_decode_batch(meta)
-            gated = self._gate_quantized_input(out, gate, native_decode=native_decode)
-        else:
-            gated = out * gate
-        output = self.o_proj(gated)[0]
+        output = None
+        if isinstance(out, PendingValueProjection) and getattr(self, "_value_program", None) is not None:
+            from ._decode_value28 import try_project
+
+            output = try_project(self, out, gate)
+        if output is None:
+            if isinstance(out, PendingValueProjection):
+                # Gate production may run on another stream. Consume it only
+                # after main_stream.wait_stream above, including on fallback.
+                gated = self._finish_value_projection(out, gate)
+            elif fuse_gate:
+                native_decode = self.native_decode_attention and is_decode_batch(meta)
+                gated = self._gate_quantized_input(out, gate, native_decode=native_decode)
+            else:
+                gated = out * gate
+            output = self.o_proj(gated)[0]
         if self.sequence_parallel_output:
             output = sp_reduce_scatter(output)
+        if _defer_post_norm:
+            return output
         return self.post_proj_norm(output) if self.post_proj_norm is not None else output
 
     def _gate_quantized_input(self, value, logits, *, native_decode):
@@ -1995,12 +2084,23 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
+        if self.use_pd_decode and self.native_decode_attention and is_950():
+            from ._decode_value28 import prepare as prepare_value28
+
+            prepare_value28(self)
+            if not self.is_window_layer and self.indexer is not None:
+                from ._sf_input28 import install
+
+                install(self)
         if self.use_pd_decode and self.native_decode_attention and self.is_window_layer and is_950():
             from .quant_mla_prolog import prepare
 
             self._hy4_quant_prolog = prepare(self, self._hy4_quant_prolog)
             if self._hy4_quant_prolog is not None:
                 logger.info_once("Quant MLA SWA prepared")
+            from ._swagate28 import install as install_swagate28
+
+            install_swagate28(self)
 
     def _attend(self, query, selected, kv_selected, wv, out):
         if self.use_fp8_cache:

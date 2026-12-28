@@ -219,6 +219,9 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         self._mega_mhc_params = None
         self._mega_mhc_attention_params = None
         self._mega_mhc_identity = None
+        self._ihc_decode_kernel = None
+        self._ihc_pre_prefix = None
+        self._ihc_pre_mean = None
         if self.self_attn.use_cann_prefill:
             self.hc_attn_layer.configure_prefill_post()
             self.hc_mlp_layer.configure_prefill_post()
@@ -272,7 +275,17 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         if not self._use_mega_mhc:
             return
         self._mega_mhc_params = self._pack_mega_mhc_params(self.hc_mlp_layer.hc_pre, self.post_attention_layernorm)
+        from ._decode_ihc.fast28 import prepare as prepare_ihc28
+
+        self._ihc_fast28 = prepare_ihc28(self)
         self._mega_mhc_attention_params = self._pack_mega_mhc_params(self.hc_attn_layer.hc_pre, self.input_layernorm)
+        if is_950() and self._use_mega_mhc_decode and self._mega_mhc_params is not None:
+            from ._decode_ihc import load
+
+            device = torch.npu.current_device()
+            self._ihc_decode_kernel = load("v5", device)
+            self._ihc_pre_prefix = load("x30", device)
+            self._ihc_pre_mean = load("t37", device)
 
     @staticmethod
     def _pack_mega_mhc_params(pre, norm):
@@ -300,6 +313,20 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
 
     def _prepare_mega_mhc_attention(self, hidden_states):
         hidden_states = self.hc_attn_layer.prepare_input(hidden_states)
+        prefix = getattr(self, "_ihc_pre_prefix", None)
+        tail = getattr(self, "_ihc_pre_mean", None)
+        if (
+            prefix is not None
+            and tail is not None
+            and self._has_mega_mhc_batch()
+            and not self.sequence_parallel
+            and torch.npu.is_current_stream_capturing()
+        ):
+            from ._decode_ihc.pre import prepare
+
+            result = prepare(self, hidden_states, prefix, tail)
+            if result is not None:
+                return result
         hidden_states, post_gates, residual = self.hc_attn_layer.pre(hidden_states)
         return self.input_layernorm(hidden_states), post_gates, residual
 
@@ -313,6 +340,28 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
                 f"HY4 MegaMHC identity buffer is not initialized for {tokens} tokens; "
                 "preallocate it before graph capture"
             )
+        boundary = getattr(self, "_ihc_decode_kernel", None)
+        if (
+            boundary is not None
+            and 0 < tokens <= 12
+            and self._has_mega_mhc_batch()
+            and torch.npu.is_current_stream_capturing()
+        ):
+            to_attention = params is self._mega_mhc_attention_params and norm is self.input_layernorm
+            from_attention = params is self._mega_mhc_params and norm is self.post_attention_layernorm
+            if to_attention or from_attention:
+                output = boundary(
+                    hidden_states,
+                    residual,
+                    post_gates,
+                    params,
+                    identity[:tokens],
+                    pre,
+                    norm,
+                    share=to_attention and self.self_attn._can_share_ihc_input(hidden_states),
+                )
+                if output is not None:
+                    return output
         residual, post, _, _, hidden_states, _, _ = mega_mhc(
             hidden_states.contiguous(),
             residual,
@@ -327,18 +376,12 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         # MegaMHC adds epsilon to pre gates only; HY4 also offsets post gates.
         return hidden_states, post.squeeze(-1) + pre.hc_eps, residual
 
-    def _finish_mega_mhc_mlp(self, positions, hidden_states, post_gates, residual):
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states, post_gates, residual = self._mega_mhc_boundary(
-            hidden_states,
-            residual,
-            post_gates,
-            self._mega_mhc_params,
-            self.hc_mlp_layer.hc_pre,
-            self.post_attention_layernorm,
-        )
+    def _finish_mega_mhc_mlp(self, positions, hidden_states, post_gates, residual, *, target=None):
+        from ._decode_ihc.fast28 import after_attention
+
+        result = after_attention(self, positions, hidden_states, post_gates, residual, target)
         logger.info_once("HYV4 Flash uses CANN MegaMHC for the attention-to-MLP boundary.")
-        return self.mlp(hidden_states), residual, post_gates
+        return result
 
     def _has_mega_mhc_batch(self):
         if self.sequence_parallel or self._mega_mhc_params is None:
@@ -587,12 +630,9 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 else:
                     hidden = layer.engram_layer(hidden, cast(torch.Tensor, hashes)[index], embedding_rows=rows[index])
             if pending is not None:
-                attention = layer._mega_mhc_boundary(
-                    *pending,
-                    layer._mega_mhc_attention_params,
-                    layer.hc_attn_layer.hc_pre,
-                    layer.input_layernorm,
-                )
+                from ._decode_ihc.fast28 import next_boundary
+
+                attention = next_boundary(layer, pending)
                 logger.info_once("HYV4 Flash uses cross-layer CANN MegaMHC boundaries.")
             elif cross_layer_mega_mhc and layer._can_use_mega_mhc(hidden):
                 attention = layer._prepare_mega_mhc_attention(hidden)
@@ -600,12 +640,17 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 hidden, _ = layer(positions, hidden, None)
                 continue
 
-            pending = layer._finish_mega_mhc_mlp(positions, *attention)
             next_index = layer_index + 1
+            target = None
             if next_index < self.end_layer and next_index not in self.engram_hash_indices:
-                next_layer = self.layers[next_index]
-                if next_layer._mega_mhc_attention_params is not None and next_layer._can_use_mega_mhc(pending[1]):
-                    continue
+                target = self.layers[next_index]
+            pending = layer._finish_mega_mhc_mlp(positions, *attention, target=target)
+            if target is not None and target._mega_mhc_attention_params is not None and target._can_use_mega_mhc(pending[1]):
+                continue
+            from ._decode_ihc.fast28 import PendingNorm
+
+            if isinstance(pending[0], PendingNorm):
+                pending = (pending[0].restore(), *pending[1:])
             hidden = layer.hc_mlp_layer.post(*pending)
             pending = None
         if pp.is_last_rank:
@@ -714,9 +759,54 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
                 module.pack_mega_mhc_weights()
             elif isinstance(module, FlashHCHeadLayer):
                 module.pack_native_head_weights()
+        _install_vocab28(self)
 
     @staticmethod
     def get_model_state_cls():
         from .model_state import FlashModelState
 
         return FlashModelState
+
+
+def _vocab28_dispatch(lm_head, hidden_states, head_dtype):
+    from ._vocab28 import dispatch
+
+    role = lm_head._hy4_vocab28_role
+    logits = dispatch(lm_head, hidden_states, head_dtype, role != "draft", role != "target")
+    if logits is not None:
+        if head_dtype is None:
+            logger.info_once("HY4 vocabulary28 selected for DFly BF16 projection")
+        else:
+            logger.info_once("HY4 vocabulary28 selected for target FP32 projection")
+        return logits
+    return project_fp32_head(lm_head, hidden_states, head_dtype)
+
+
+def _install_vocab28(model):
+    import os
+
+    head = getattr(model, "lm_head", None)
+    role = getattr(head, "_hy4_vocab28_role", os.environ.get("HY4_HEAD28"))
+    if role not in ("target", "draft", "both"):
+        return
+    if (
+        getattr(head, "projection_hook", None) not in (project_fp32_head, _vocab28_dispatch)
+        or getattr(head, "tp_size", None) != 1
+        or getattr(head, "bias", None) is not None
+        or not isinstance(model.logits_processor, FlashLogitsProcessor)
+    ):
+        return
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+
+    from ._vocab28 import install
+
+    if (
+        getattr(head, "parallel_mode", None) is VocabParallelMode.STANDARD
+        and isinstance(head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+        and install(head, "whole")
+    ):
+        head._hy4_vocab28_role = role
+        head.projection_hook = _vocab28_dispatch

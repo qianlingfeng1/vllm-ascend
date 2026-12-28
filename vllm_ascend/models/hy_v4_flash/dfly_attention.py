@@ -157,8 +157,9 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         self.context: DFlyAttentionMetadata | None = None
         self.post_proj_norm = RMSNorm(hidden, config.rms_norm_eps) if config.attn_post_proj_norm is not False else None
 
-    def _project_query(self, hidden: torch.Tensor) -> torch.Tensor:
-        query = self.q_a_proj(hidden)[0]
+    def _project_query(self, hidden: torch.Tensor, query: torch.Tensor | None = None) -> torch.Tensor:
+        if query is None:
+            query = self.q_a_proj(hidden)[0]
         norm = self.q_a_layernorm
         scale_alg = get_mxfp8_scale_alg(self.q_b_proj, query)
         if (
@@ -179,15 +180,29 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         return self.q_b_proj(norm(query))[0]
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        query = self._project_query(hidden_states).view(-1, self.local_heads, self.nope_dim + self.rope_dim)
-        latent, rope = self.kv_a_proj_with_mqa(hidden_states)[0].split((self.latent_dim, self.rope_dim), -1)
+        state = getattr(self, "_hy4_dfa28", None)
+        inputs = None
+        if state is not None:
+            from ._dfa28 import project
+
+            inputs = project(self, hidden_states, state)
+        if inputs is None:
+            query = self._project_query(hidden_states)
+            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+            gate = None
+        else:
+            qa, kv, gate = inputs
+            query = self._project_query(hidden_states, qa)
+        query = query.view(-1, self.local_heads, self.nope_dim + self.rope_dim)
+        latent, rope = kv.split((self.latent_dim, self.rope_dim), -1)
         latent = self.kv_a_layernorm(latent)
         q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
         q_rope, k_rope = self.rotary_emb(positions, q_rope.flatten(1).contiguous(), rope.contiguous())
         q_rope = q_rope.view(-1, self.local_heads, self.rope_dim)
         output = hidden_states.new_zeros((hidden_states.shape[0], self.local_heads * self.v_dim))
         self._forward_paged(q_nope, q_rope, latent, k_rope, output)
-        gate = self.linear_gate(hidden_states)[0]
+        if gate is None:
+            gate = self.linear_gate(hidden_states)[0]
         if self.fuse_output_gate and output.device.type == "npu":
             # output is fresh local storage; the public fusion preserves the
             # BF16 sigmoid boundary while removing its temporary and a launch.
