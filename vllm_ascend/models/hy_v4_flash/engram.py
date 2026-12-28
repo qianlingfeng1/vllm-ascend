@@ -33,7 +33,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
-from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES, INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
     MAX_FUSED_QUERY_LEN,
     fused_engram_hashes,
@@ -55,12 +55,12 @@ def get_flash_attention_metadata(layer_name=None):
     if not isinstance(metadata, dict):
         return None
     batch = metadata.get(layer_name) if layer_name is not None else next(iter(metadata.values()), None)
-    if batch is None or hasattr(batch, "query_start_loc_device"):
+    if batch is None or hasattr(batch, "prefill_reqs"):
         return batch
     flags = getattr(batch, "is_prefilling", None)
     return SimpleNamespace(
-        query_start_loc=tuple(batch.query_start_loc_cpu[: batch.num_reqs + 1].tolist()),
-        query_start_loc_device=batch.query_start_loc,
+        query_start_loc_cpu=tuple(batch.query_start_loc_cpu[: batch.num_reqs + 1].tolist()),
+        query_start_loc=batch.query_start_loc,
         prefill_reqs=tuple(flags[: batch.num_reqs].tolist()) if flags is not None else (),
     )
 
@@ -356,8 +356,8 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
         if batch is None:
             output.fill_(-1)
             return
-        starts = batch.query_start_loc
-        starts_device = batch.query_start_loc_device
+        starts = batch.query_start_loc_cpu
+        starts_device = batch.query_start_loc
         if (
             self.use_fused_prefill
             and HAS_TRITON
@@ -1222,6 +1222,7 @@ class FlashModelState(AscendModelState):
         self._flash_model = getattr(model, "language_model", model).model
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
+        self._reuse_decode = self._decode_optimizations and is_decode_consumer(vllm_config)
         self._graph_hashes = None
         layers = vllm_config.compilation_config.static_forward_context
         self._flashmla_request_slots = (
@@ -1265,6 +1266,7 @@ class FlashModelState(AscendModelState):
         slots = getattr(self, "_flashmla_request_slots", None)
         self._pool_refresh = torch.zeros_like(slots) if slots is not None else None
         self._pool_requests = set()
+        self._eager_request_slots = {}
         shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for layer in group_layers:
             geometry_fn = getattr(layer, "decode_index_cache_geometry", None)
@@ -1291,30 +1293,69 @@ class FlashModelState(AscendModelState):
                 self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
             layer.pool_refresh = self._pool_refresh
 
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        getattr(self, "_eager_request_slots", {}).pop(req_id, None)
+        getattr(self, "_decode_owners", {}).pop(req_id, None)
+
     def can_skip_spec_cpu_length_sync(self) -> bool:
-        """Skip the runner snapshot only when eager batches recover exact lengths below."""
+        """FlashMLA consumes the rejection-corrected device lengths in both execution modes."""
         return self._decode_optimizations and self._flash_model.uses_dfly and self._flashmla_request_slots is not None
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        uniform_eager = False
+        if (
+            not self._graph_decode
+            and getattr(self, "_reuse_decode", False)
+            and self._flashmla_request_slots is not None
+            and not input_batch.is_dummy
+            and not input_batch.has_prefill
+            and input_batch.num_reqs
+            and not kwargs.get("for_capture", False)
+        ):
+            # A partial draft budget can change request boundaries on device.
+            widths = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
+            drafts = getattr(input_batch, "num_draft_tokens_per_req", None)
+            uniform_eager = bool(
+                0 < widths.min() == widths.max() <= BATCH_VERIFY_MAX_QUERIES
+                and input_batch.num_tokens == input_batch.num_reqs * int(widths[0])
+                and not (drafts is not None and 0 < input_batch.num_draft_tokens < drafts.sum())
+            )
+        batched = self._graph_decode or uniform_eager
         # A PD consumer can enter graph replay without an eager page refresh.
         # Track request identity across slot reordering, and reseed after a gap.
         refresh = getattr(self, "_pool_refresh", None)
         previous_requests = getattr(self, "_pool_requests", ())
+        warm = False
         if refresh is not None:
-            if not self._graph_decode or input_batch.is_dummy:
+            if not batched or input_batch.is_dummy:
                 self._pool_requests = set()
                 refresh.zero_()
             else:
                 ids = input_batch.req_ids[: input_batch.num_reqs]
-                flags = [int(req not in self._pool_requests) for req in ids]
-                self._pool_requests = set(ids)
+                # Request state slots can move after preemption. Initialize
+                # cold runs on device instead of copying a CPU flags tensor.
+                current = dict(zip(ids, input_batch.idx_mapping_np[: input_batch.num_reqs]))
+                prior = getattr(self, "_decode_owners", {})
+                warm = True
                 refresh.zero_()
-                if any(flags):
-                    refresh[: len(flags)].copy_(torch.tensor(flags, dtype=torch.int32, device="cpu"))
+                start = None
+                for i, req in enumerate(ids):
+                    if req not in self._pool_requests or prior.get(req) != current[req]:
+                        warm = False
+                        if start is None:
+                            start = i
+                    elif start is not None:
+                        refresh[start:i].fill_(1)
+                        start = None
+                if start is not None:
+                    refresh[start : len(ids)].fill_(1)
+                self._decode_owners = current
+                self._pool_requests = set(ids)
         if (
             self._decode_optimizations
-            and self._graph_decode
+            and batched
             and not getattr(input_batch, "has_prefill", True)
             and not kwargs.get("for_capture", False)
         ):
@@ -1326,13 +1367,23 @@ class FlashModelState(AscendModelState):
         if slots is not None:
             from .flashmla import prepare_request_slots
 
+            # Only the fallback (e.g. a mixed prefill) needs a separate ownership history.
+            eager = not batched and not input_batch.is_dummy
+            if eager:
+                prior = getattr(self, "_eager_request_slots", {})
+                current = dict(zip(input_batch.req_ids, input_batch.idx_mapping_np[: input_batch.num_reqs]))
+                previous_requests = {req for req, slot in current.items() if prior.get(req) == slot}
+                self._eager_request_slots = current
+            elif getattr(self, "_eager_request_slots", None):
+                self._eager_request_slots.clear()
             prepare_request_slots(
                 metadata,
                 input_batch,
                 slots,
-                sync_lengths=not self._graph_decode and not input_batch.is_dummy,
+                eager=eager,
                 seeded_requests=previous_requests,
-                seed_flags=refresh,
+                seed_flags=None if uniform_eager and warm else refresh,
+                uniform_eager=uniform_eager,
             )
         return metadata
 

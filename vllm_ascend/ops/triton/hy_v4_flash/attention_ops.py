@@ -819,7 +819,7 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
         or cache.shape[0] % block_size != 0
         or not meta.prefill_reqs
         or not all(meta.prefill_reqs)
-        or meta.query_start_loc[0] != 0
+        or meta.query_start_loc_cpu[0] != 0
         or not 512 <= q_nope.shape[0] <= 12288
         or q_nope.device.type != "npu"
         or q_nope.dtype != torch.bfloat16
@@ -844,7 +844,7 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
     if cached is None or cached[0] != plan_key:
         win_left = 511
         q_lengths, kv_ends, spans = [], [0], []
-        for start, end, seq_len in zip(meta.query_start_loc, meta.query_start_loc[1:], meta.seq_lens):
+        for start, end, seq_len in zip(meta.query_start_loc_cpu, meta.query_start_loc_cpu[1:], meta.seq_lens_cpu):
             q_len = end - start
             prefix = seq_len - q_len
             if q_len <= 0 or prefix < 0 or seq_len > meta.block_table.shape[1] * block_size:
@@ -860,7 +860,7 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
             return None
         kv_lengths = [length for _, length in spans]
         attrs = dict(
-            cu_seqlens_q=torch.tensor(meta.query_start_loc, dtype=torch.int32, device=q_nope.device),
+            cu_seqlens_q=meta.query_start_loc[: len(meta.query_start_loc_cpu)],
             cu_seqlens_kv=torch.tensor(kv_ends, dtype=torch.int32, device=q_nope.device),
             seqused_q=torch.tensor(q_lengths, dtype=torch.int32, device=q_nope.device),
             seqused_kv=torch.tensor(kv_lengths, dtype=torch.int32, device=q_nope.device),

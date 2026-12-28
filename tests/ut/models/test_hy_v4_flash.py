@@ -111,11 +111,15 @@ class TestHYV4Flash(unittest.TestCase):
             is_prefilling=torch.tensor([False, True]),
         )
         metadata = builder.build(0, common)
-        self.assertEqual(metadata.seq_lens, (3, 7))
-        self.assertEqual(metadata.query_start_loc, (0, 1, 3))
+        self.assertEqual(metadata.seq_lens_cpu, (3, 7))
+        self.assertEqual(metadata.query_start_loc_cpu, (0, 1, 3))
         self.assertIs(metadata.block_table, common.block_table_tensor)
         captured = builder.build_for_cudagraph_capture(common)
-        self.assertIs(captured.decode_seq_lens, common.seq_lens)
+        for view in (metadata, captured):
+            self.assertIs(view.seq_lens, common.seq_lens)
+            self.assertIs(view.query_start_loc, common.query_start_loc)
+        self.assertFalse(metadata.batched_decode)
+        self.assertTrue(captured.batched_decode)
 
     def test_expanded_window_prefill_dispatch_uses_runtime_page_size(self):
         # A page size outside the old allowlist must reach the expanded-window operator.
@@ -127,7 +131,7 @@ class TestHYV4Flash(unittest.TestCase):
             use_expanded_window_prefill=True,
         )
         layer._absorb_query.side_effect = AssertionError("Unexpected fallback for 256-token pages")
-        meta = SimpleNamespace(query_start_loc=(0, 512), decode_seq_lens=None)
+        meta = SimpleNamespace(query_start_loc_cpu=(0, 512), batched_decode=False)
         query = torch.zeros(512, 1)
         expected = torch.ones_like(query)
         with patch.object(attention_ops, "attend_expanded_window", return_value=expected) as attend:
@@ -396,7 +400,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     seq_lens = torch.tensor([0, 3, 2000])
     live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])
     meta = SimpleNamespace(
-        decode_seq_lens=seq_lens,
+        seq_lens=seq_lens,
         slot_mapping=torch.where(live.flatten(), 0, -1),
         block_table=torch.zeros(3, 1, dtype=torch.int32),
     )
@@ -446,7 +450,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     cache = torch.zeros(1, 1000, dtype=torch.uint8)
     wv = torch.ones(heads, 512, 2, dtype=torch.bfloat16)
     out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
-    attention_backend._forward_decode_graph(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
+    attention_backend._forward_decode_batched(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
 
     assert len(calls) == 1
     torch.testing.assert_close(layer.topk_snapshot, calls[0])
@@ -563,7 +567,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     queries = 6
     rows = torch.arange(batch * queries).view(-1, 1)
     table = torch.arange(batch, dtype=torch.int32).view(-1, 1)
-    meta = SimpleNamespace(decode_seq_lens=torch.full((batch,), 5120), slot_mapping=rows.flatten(), block_table=table)
+    meta = SimpleNamespace(seq_lens=torch.full((batch,), 5120), slot_mapping=rows.flatten(), block_table=table)
     cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
     request_tiles = []
     update_tiles = []
@@ -646,14 +650,14 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
 
     def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
-        assert torch.equal(seq_lens, meta.decode_seq_lens[page_table.flatten()])
+        assert torch.equal(seq_lens, meta.seq_lens[page_table.flatten()])
         update_tiles.append(page_table.shape[0])
         updated_requests.extend(page_table.flatten().tolist())
 
     def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         request = page_table.item()
-        assert seq_len == meta.decode_seq_lens[request]
+        assert seq_len == meta.seq_lens[request]
         updated_requests.append(request)
 
     monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
@@ -675,7 +679,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
-    attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
+    attention_backend._forward_decode_batched(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
     if batch in (2, 4, 8):
         assert request_tiles == [batch]
         assert update_tiles == [batch]
@@ -772,7 +776,8 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
 
     def copy_pool_keys(cache, block_table, keys, first_group, actual_block_size, compress_ratio, *, write, end_group):
         read_paths.append("pooled")
-        assert (first_group, actual_block_size, compress_ratio, write, end_group) == (0, block_size, ratio, False, None)
+        assert (first_group, actual_block_size, compress_ratio, write) == (0, block_size, ratio, False)
+        torch.testing.assert_close(end_group, torch.tensor([sequence_length // ratio]))
         keys.copy_(pool)
 
     def read_index_rows(cache, block_table, actual_block_size, history, position_ndim):
@@ -803,7 +808,9 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
         _read_index_rows=read_index_rows,
         _gather_attention_rows=lambda *args, **kwargs: None,
     )
-    meta = SimpleNamespace(query_start_loc=[0, query_rows], block_table=table.unsqueeze(0))
+    meta = SimpleNamespace(
+        query_start_loc_cpu=[0, query_rows], seq_lens=torch.tensor([sequence_length]), block_table=table.unsqueeze(0)
+    )
     monkeypatch.setattr(attention_backend, "native_indexpool_select", must_not_select_with_fixed_geometry)
     monkeypatch.setattr(attention_backend, "mla_context", lambda query, *args, **kwargs: query)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weights: context)
@@ -1105,7 +1112,7 @@ def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
     state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["attn"])]), None)
     table = torch.arange(batch, dtype=torch.int32).view(-1, 1)
     meta = SimpleNamespace(
-        decode_seq_lens=torch.full((batch,), block),
+        seq_lens=torch.full((batch,), block),
         slot_mapping=torch.arange(batch * queries),
         block_table=table,
     )
@@ -1155,7 +1162,7 @@ def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
         torch.testing.assert_close(layer.pool_refresh, expected_flags)
         trace.clear()
         out = torch.empty_like(rows)
-        attention_backend._forward_decode_graph(
+        attention_backend._forward_decode_batched(
             layer, meta, cache.view(-1, 1000), block, rows, rows, rows.T, query, None, out
         )
         torch.testing.assert_close(out, torch.full_like(rows, 7))
@@ -1426,6 +1433,8 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         num_reqs=1,
         query_start_loc_cpu=torch.tensor([0, 6]),
         seq_lens_cpu=lengths,
+        seq_lens=lengths.clone(),
+        query_start_loc=torch.tensor([0, 6]),
         block_table_tensor=torch.tensor([[0, 1]]),
         slot_mapping=torch.arange(6),
         is_prefilling=torch.tensor([False]),
@@ -1452,13 +1461,13 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         cache[102, 0] = future_value
         output = torch.empty(6, 1, 512)
         attention_backend._attend_decode_request(
-            layer, meta, 0, meta.seq_lens[0], cache, 64, query, None, output, None, None, 1
+            layer, meta, 0, meta.seq_lens_cpu[0], cache, 64, query, None, output, None, None, 1
         )
         outputs.append(output)
     # Query position 101 cannot see row 102, but the following query can.
     torch.testing.assert_close(outputs[0][0], outputs[1][0], rtol=0, atol=0)
     assert not torch.equal(outputs[0][1], outputs[1][1])
-    assert meta.seq_lens == (107,)
+    assert meta.seq_lens_cpu == (107,)
     assert runner._sync_num_computed_tokens.call_count == 2
 
 
@@ -2158,6 +2167,8 @@ def test_fields_match_original_and_groups_remain_independent(precise, mask):
         num_reqs=n,
         query_start_loc_cpu=torch.arange(n + 1, dtype=torch.int32) * 6,
         seq_lens_cpu=torch.arange(n, dtype=torch.int32) + 131072,
+        seq_lens=torch.arange(n, dtype=torch.int32) + 131070,
+        query_start_loc=torch.arange(n + 1, dtype=torch.int32) * 6,
         is_prefilling=None if mask is None else torch.tensor(mask, dtype=torch.bool),
     )
     prefill = () if mask is None else tuple(mask)
@@ -2173,15 +2184,15 @@ def test_fields_match_original_and_groups_remain_independent(precise, mask):
             group = builder.build(0, source)
             assert group.block_table is source.block_table_tensor
             assert group.slot_mapping is source.slot_mapping
-            assert group.query_start_loc == tuple(common.query_start_loc_cpu.tolist())
-            assert group.seq_lens == tuple(common.seq_lens_cpu.tolist())
+            assert group.query_start_loc_cpu == tuple(common.query_start_loc_cpu.tolist())
+            assert group.seq_lens_cpu == tuple(common.seq_lens_cpu.tolist())
             assert group.precise_decode_reqs == (tuple(not x for x in prefill) if precise else ())
             assert group.prefill_reqs == prefill
             groups.append(group)
         assert len({id(group) for group in groups}) == 7
         for group in groups[1:]:
-            assert group.query_start_loc is groups[0].query_start_loc
-            assert group.seq_lens is groups[0].seq_lens
+            assert group.query_start_loc_cpu is groups[0].query_start_loc_cpu
+            assert group.seq_lens_cpu is groups[0].seq_lens_cpu
             assert group.precise_decode_reqs is groups[0].precise_decode_reqs
             assert group.prefill_reqs is groups[0].prefill_reqs
         assert [group.block_table.item() for group in groups] == list(range(7))
@@ -2191,7 +2202,7 @@ def test_fields_match_original_and_groups_remain_independent(precise, mask):
     common.seq_lens_cpu.add_(1)
     with attention_backend.flash_metadata_batch():
         source = SimpleNamespace(**vars(common), block_table_tensor=torch.tensor([0]), slot_mapping=torch.tensor([1]))
-        assert builder.build(0, source).seq_lens == tuple(common.seq_lens_cpu.tolist())
+        assert builder.build(0, source).seq_lens_cpu == tuple(common.seq_lens_cpu.tolist())
 
 
 def test_distinct_sources_and_request_counts_do_not_alias():

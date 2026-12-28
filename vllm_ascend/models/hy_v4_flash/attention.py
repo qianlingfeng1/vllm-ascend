@@ -1250,18 +1250,18 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
     def forward(self, positions, hidden_states):
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
-        graph_decode = meta is not None and meta.decode_seq_lens is not None
+        batched_decode = meta is not None and meta.batched_decode
         full_prefill = (
             self.use_cann_prefill
             and meta is not None
-            and not graph_decode
+            and not batched_decode
             and is_prefill_batch(meta)
-            and meta.query_start_loc[0] == 0
+            and meta.query_start_loc_cpu[0] == 0
         )
         quant_prolog = getattr(self, "_hy4_quant_prolog", None)
         if (
             quant_prolog is not None
-            and graph_decode
+            and batched_decode
             and hidden_states.dtype == torch.bfloat16
             and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
         ):
@@ -1285,7 +1285,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
             if (
                 full_prefill
-                and cast(FlashAttentionMetadata, meta).query_start_loc[-1] == q.shape[0] > 0
+                and cast(FlashAttentionMetadata, meta).query_start_loc_cpu[-1] == q.shape[0] > 0
                 and self.use_eager_prefill_rotary
                 and HAS_TRITON
                 and q.device.type == "npu"
@@ -1304,7 +1304,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
 
         rotary_inputs = (
             pack_decode_rotary_inputs(q_pe, k_pe)
-            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
+            if getattr(self, "decode_data_fusions", False)
+            and batched_decode
+            and torch.npu.is_current_stream_capturing()
             else None
         )
         if rotary_inputs is None:
@@ -1313,10 +1315,10 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
-        fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
+        fuse_gate = self.fuse_attn_output_gate and batched_decode and self._can_fuse_output_gate(out)
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (
-            self.overlap_attn_output_gate and (graph_decode or prefill_overlap) and not self.sequence_parallel_output
+            self.overlap_attn_output_gate and (batched_decode or prefill_overlap) and not self.sequence_parallel_output
         )
         if overlap_gate:
             if prefill_overlap:
@@ -1601,8 +1603,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         ratio = indexer.ratio
         segments = []
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
-        for request, seq_len in enumerate(meta.seq_lens):
-            start, stop = meta.query_start_loc[request : request + 2]
+        for request, seq_len in enumerate(meta.seq_lens_cpu):
+            if getattr(meta, "eager_prompt_tokens_cpu", None) is not None and not meta.prefill_reqs[request]:
+                # The decode reader updates completed groups from device lengths.
+                continue
+            start, stop = meta.query_start_loc_cpu[request : request + 2]
             if start == stop:
                 continue
             context_len = seq_len - (stop - start)
