@@ -75,7 +75,14 @@ class DFlyFeedForward(HYV4DFlyFeedForward):
     """Dense draft FFN with fused activation and MXFP8 quantization."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
+        state = getattr(self, "_hy4_ffn28", None)
+        gate_up = None
+        if state is not None:
+            from ._df28 import project
+
+            gate_up = project(self, x, state)
+        if gate_up is None:
+            gate_up, _ = self.gate_up_proj(x)
         scale_alg = get_mxfp8_scale_alg(self.down_proj, gate_up)
         if scale_alg is None:
             return self.down_proj(self.act_fn(gate_up))[0]
@@ -308,6 +315,10 @@ class FlashDFlyDraft(nn.Module):
         missing = self._required_weights().keys() - seen
         if missing:
             raise ValueError(f"Missing required DFly weights: {sorted(missing)}")
+        if self.sample_from_anchor:
+            from ._dfa28 import install
+
+            install(self)
         return loaded
 
 

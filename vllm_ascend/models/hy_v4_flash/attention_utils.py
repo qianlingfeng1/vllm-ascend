@@ -59,6 +59,22 @@ class HY4MLACacheMixin:
             wv = wv.transpose(1, 2).contiguous()
         # Quant MLA Prolog has already absorbed the key projection for SWA.
         absorbed = getattr(self, "_hy4_quant_prolog", None) is not None and q_nope.shape[-1] == self.latent_dim
+        # The in-place rotary kernel leaves the two views adjacent in the
+        # original private projection. A packed or separately rotated tail
+        # can have a different storage, stride or offset and still needs cat.
+        if (
+            absorbed
+            and q_nope.ndim == q_pe.ndim == 3
+            and q_nope.shape[:2] == q_pe.shape[:2]
+            and q_nope.dtype == q_pe.dtype == torch.bfloat16
+            and q_nope.device == q_pe.device
+            and q_nope.stride() == q_pe.stride() == (64 * 576, 576, 1)
+            and q_nope.shape[1:] == (64, 512)
+            and q_pe.shape[-1] == 64
+            and q_pe.storage_offset() == q_nope.storage_offset() + q_nope.shape[-1]
+            and q_nope.untyped_storage().data_ptr() == q_pe.untyped_storage().data_ptr()
+        ):
+            return q_nope.as_strided((*q_nope.shape[:2], 576), q_nope.stride()), wv
         q_latent = q_nope if absorbed else head_bmm(q_nope, wk)
         return torch.cat((q_latent, q_pe), dim=-1), wv
 

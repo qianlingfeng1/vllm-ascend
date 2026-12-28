@@ -160,3 +160,123 @@ _DECODE_ROTARY_MAX_HEADS = 128
 
 
 _DECODE_ROTARY_HEAD_BLOCK = 32
+
+
+# QuantMLAProlog returns one private BF16 [tokens, 64, 576] projection.
+# Eight heads per program amortize phase loads at low decode batch sizes.
+_ABSORBED_HEADS = 64
+_ABSORBED_WIDTH = 576
+_ABSORBED_TILE = 8
+_ABSORBED_ROTARY_MAX_ROWS = 511
+
+
+@triton.jit(do_not_specialize=["length", "ps0", "ps1"])
+def _rotate_query_tiles(
+    query,
+    key,
+    positions,
+    table,
+    k_out,
+    length,
+    qs0: tl.constexpr,
+    qs1: tl.constexpr,
+    ks0: tl.constexpr,
+    ps0,
+    ps1,
+    HEADS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
+):
+    tiles = HEADS // BLOCK
+    pid = tl.program_id(0).to(tl.int64)
+    t = pid // tiles
+    part = pid % tiles
+    lane = tl.arange(0, 32)
+    h = ((lane % 3) == 1) & (lane <= 3 * H)
+    w = ((lane % 3) == 2) & (lane <= 3 * W)
+    pos = positions + t * ps1
+    pt = tl.load(pos).to(tl.int64)
+    ph = tl.load(pos + ps0).to(tl.int64)
+    pw = tl.load(pos + 2 * ps0).to(tl.int64)
+    coord = tl.where(h, ph, tl.where(w, pw, pt))
+    coord = tl.where(coord < 0, coord + length, coord)
+    coord = tl.minimum(tl.maximum(coord, 0), length - 1)
+    offset = coord * 64 + lane
+    cos = tl.load(table + offset)
+    sin = tl.load(table + offset + 32)
+    row = (part * BLOCK + tl.arange(0, BLOCK))[:, None]
+    dim = tl.arange(0, 64)[None, :]
+    qi = tl.load(query + t * qs0 + row * qs1 + dim)
+    q1, q2 = tl.split(tl.reshape(qi, (BLOCK, 32, 2)))
+    qo = tl.interleave(q1 * cos - q2 * sin, q2 * cos + q1 * sin)
+    tl.store(query + t * qs0 + row * qs1 + dim, qo)
+    if part == 0:
+        ki = tl.load(key + t * ks0 + dim)
+        k1, k2 = tl.split(tl.reshape(ki, (1, 32, 2)))
+        ko = tl.interleave(k1 * cos - k2 * sin, k2 * cos + k1 * sin)
+        tl.store(k_out + t * 64 + dim, ko)
+
+
+def rotate_absorbed_query_(
+    query: torch.Tensor, key: torch.Tensor, positions: torch.Tensor, rope
+) -> torch.Tensor | None:
+    """Rotate the private absorbed Q tail in place and return a new contiguous K.
+
+    The leading 512 channels of each head and the strided KV buffer are read-only.
+    On unsupported layouts, decline before any write. The caller owns the query
+    projection exclusively and must not use the original tail afterwards.
+    """
+    if (
+        query.device.type != "npu"
+        or query.device != key.device
+        or query.device != positions.device
+        or query.dtype != torch.bfloat16
+        or key.dtype != query.dtype
+        or query.ndim != 3
+        or not 0 < query.shape[0] <= _ABSORBED_ROTARY_MAX_ROWS
+        or query.shape[1:] != (_ABSORBED_HEADS, _DECODE_ROTARY_WIDTH)
+        or query.stride() != (_ABSORBED_HEADS * _ABSORBED_WIDTH, _ABSORBED_WIDTH, 1)
+        or key.shape != (query.shape[0], _DECODE_ROTARY_WIDTH)
+        or key.stride() != (_ABSORBED_WIDTH, 1)
+        or positions.shape != (3, query.shape[0])
+        or positions.dtype not in (torch.int32, torch.int64)
+        or not getattr(rope, "mrope_interleaved", False)
+        or rope.is_neox_style
+        or rope.head_size != _DECODE_ROTARY_WIDTH
+        or rope.rotary_dim != _DECODE_ROTARY_WIDTH
+        or not hasattr(rope, "_match_cos_sin_cache_dtype")
+    ):
+        return None
+    sections = getattr(rope, "mrope_section", None)
+    if not sections or len(sections) != 3 or sum(sections) != _DECODE_ROTARY_WIDTH // 2 or min(sections) < 0:
+        return None
+    table = rope._match_cos_sin_cache_dtype(query)
+    if (
+        table.device != query.device
+        or table.dtype != query.dtype
+        or table.ndim != 2
+        or not table.shape[0]
+        or table.shape[1] != _DECODE_ROTARY_WIDTH
+        or not table.is_contiguous()
+    ):
+        return None
+    rows, heads, _ = query.shape
+    result = key.new_empty((rows, _DECODE_ROTARY_WIDTH))
+    _rotate_query_tiles[(rows * (heads // _ABSORBED_TILE),)](
+        query,
+        key,
+        positions,
+        table,
+        result,
+        table.shape[0],
+        query.stride(0),
+        query.stride(1),
+        key.stride(0),
+        *positions.stride(),
+        heads,
+        _ABSORBED_TILE,
+        *sections[1:],
+        num_warps=4,
+    )
+    return result

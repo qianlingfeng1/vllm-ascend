@@ -23,6 +23,8 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynam
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
+from . import _gmm2_down
+from ._decode_route_pair import runtime as route_pair
 from .attention_backend import get_flash_attention_metadata
 from .config import uses_prefill_ops
 
@@ -74,7 +76,32 @@ class _ClampedW4A4MoE(_ClampedSiluMoE, AscendW4A4MXFP4DynamicFusedMoEMethod):
 
 
 class _ClampedW4A8MoE(_ClampedSiluMoE, AscendW4A8MXFPDynamicFusedMoEMethod):
-    pass
+    # Both MX GMMs accept counts. The clamp/quantize kernel also consumes
+    # counts, so a prefix sum from MC2 would require converting them back.
+    prefer_mc2_counts = True
+
+    def process_weights_after_loading(self, layer):
+        if not hasattr(self, "_down28") or getattr(layer, "_mxfp4_transformed", False):
+            return super().process_weights_after_loading(layer)
+        layer._down28_state = None
+        state = _gmm2_down.prepare(self, layer)
+        super().process_weights_after_loading(layer)
+        if state is not None:
+            layer._down28_state = _gmm2_down.verify(self, layer, state, super().apply_gmm2)
+
+    def restore_weights_for_rl_loading(self, layer):
+        if hasattr(layer, "_down28_state"):
+            layer._down28_state = None
+        return super().restore_weights_for_rl_loading(layer)
+
+    def apply_gmm2(self, mlp_compute_input, hidden_states, act_out_scale):
+        if hasattr(self, "_down28") and mlp_compute_input.activation == MoEActivation.SILU:
+            result = _gmm2_down.try_decode(
+                self, mlp_compute_input, hidden_states, act_out_scale, get_flash_attention_metadata
+            )
+            if result is not None:
+                return result
+        return super().apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
 
 
 class _ClampedMXFP8MoE(_ClampedSiluMoE, AscendW8A8MXFP8DynamicFusedMoEMethod):
@@ -185,24 +212,48 @@ class AscendFlashMoE(HYV4FlashMoE):
         if (mixed_serving or eager_producer) and is_950() and not envs.VLLM_BATCH_INVARIANT:
             self.gate.enable_prefill_router(mixed_serving=mixed_serving)
 
+        if (
+            vllm_config.lora_config is not None
+            or getattr(vllm_config.parallel_config, "enable_eplb", False)
+            or getattr(vllm_config.model_config, "enable_sleep_mode", False)
+        ):
+            self._route_pair = None
         runner = self.experts
         routed = runner.routed_experts
         if (getattr(config, "swiglu_limit", None) or 0) > 0:
             _use_clamped_experts(routed)
+            # Only the local, replicated decode branch has no communication
+            # or dependency on the routed result.
+            runner.overlap_local_shared = (
+                is_950()
+                and not uses_prefill_ops(vllm_config)
+                and vllm_config.lora_config is None
+                and isinstance(getattr(routed.quant_method, "quant_method", None), _ClampedW4A8MoE)
+            )
 
-    def forward(self, hidden_states):
+            if runner.overlap_local_shared and not envs.VLLM_BATCH_INVARIANT:
+                _gmm2_down.configure(routed.quant_method.quant_method, self.gate, config, vllm_config)
+
+    def forward(self, hidden_states, *, _wide=None, _defer_combine=False):
+        route_pair.prepare(self)
+        batch = get_flash_attention_metadata(self.metadata_layer_name)
         if (
-            not is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
+            not is_decode_batch(batch)
             or not is_950()
             or self.combine_output_norm is None
         ):
             return super().forward(hidden_states)
         original_shape = hidden_states.shape
         flat = hidden_states.reshape(-1, original_shape[-1])
-        router_logits, _ = self.gate(flat)
-        # The runner combines the expert branches and performs any required TP
-        # reduction before normalization. Keep the BF16 expert-sum boundary.
-        combined = self.experts(hidden_states=flat, router_logits=router_logits)
+        combined = route_pair.try_decode(self, flat, batch, wide=_wide)
+        if combined is None:
+            router_logits, _ = self.gate(flat)
+            combined = self.experts(hidden_states=flat, router_logits=router_logits)
+        # Both paths retain the runner's TP reduction and BF16 expert-sum boundary.
         norm = self.combine_output_norm
+        if _defer_combine and combined.shape == original_shape == (6, 3072):
+            from ._decode_ihc.fast28 import PendingNorm
+
+            return PendingNorm(combined, norm)
         result = torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
         return result.view(original_shape)

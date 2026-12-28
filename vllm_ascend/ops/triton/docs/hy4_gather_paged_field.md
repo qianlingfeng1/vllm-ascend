@@ -74,3 +74,15 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
 Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+
+## Last complete index groups
+
+For A5 PD decode, `tail_fields` reads the last one or two groups of four
+tokens using 64 or 128 rows per page. The contiguous byte cache contains a
+280-byte aligned field per token. It holds 128 BF16 values and three INT64
+coordinates. The result includes the start and exclusive end group for each
+request, plus raw features and positions with the same shape and byte order
+as the original gather. The number of output rows is fixed by the captured
+query width. Padding reads logical row zero, just like the original gather.
+Page tables and sequence lengths follow the original paged gather contract.
+Unsupported layouts return `None` and use the original gather and view logic.

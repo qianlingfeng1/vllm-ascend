@@ -49,11 +49,12 @@ from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routi
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
+    SharedExpertMLPPath,
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
-from vllm_ascend.utils import super_kernel_scope
+from vllm_ascend.utils import shared_experts_calculation_stream, super_kernel_scope
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -707,7 +708,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     ) -> torch.Tensor:
         """Run the latent up projection before joining the SP shared output."""
         if residual is not None:
-            fused_output = super().apply_routed_output_transform(fused_output, residual=residual)
+            # Preserve all preceding shared/MC2 waits and scaling. The optional
+            # HY4 projection has the same in-place contract as the native path.
+            project = getattr(self, "_hy4_residual24", None)
+            result = project(self, fused_output, residual) if project is not None else None
+            if result is None:
+                fused_output = super().apply_routed_output_transform(fused_output, residual=residual)
+            else:
+                fused_output = result
         else:
             fused_output = super().apply_routed_output_transform(fused_output)
         shared_experts = self.ascend_shared_experts
@@ -824,6 +832,48 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         return router_logits, shared_input_ready, router_output_ready, submitted_gate_up
 
+    overlap_local_shared: bool = False
+
+    def _can_run_local_shared(self, x: torch.Tensor | None) -> bool:
+        shared = self.ascend_shared_experts
+        return bool(
+            self.overlap_local_shared
+            and shared is not None
+            and x is not None
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.device.type == "npu"
+            and 0 < x.shape[0] <= 8
+            and x.shape[1] == shared.shared_expert_input_size
+            and not shared.multistream_overlap
+            and not self.is_internal_router
+            and not self._shared_gate_add_enabled
+            and not self._megamoe_shared_expert_fused
+            and not shared._megamoe_shared_weights_disposed
+            and self.moe_config.tp_group.world_size == 1
+            and shared.parallel_mode() is SharedExpertParallelMode.TENSOR_PARALLEL
+            and getattr(shared, "lora_context", None) is None
+            and getattr(self.routed_experts, "_ascend_moe_lora_context", None) is None
+            and shared._select_mlp_path() is SharedExpertMLPPath.W8A8_MXFP_LINEAR
+            and get_ascend_config().enable_fused_mc2 == 0
+            and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.MC2
+            and torch.npu.is_current_stream_capturing()
+        )
+
+    def _submit_local_shared(self, inputs: PreparedSharedExpertInput) -> torch.Tensor:
+        # No TP/SP collectives, gate-add tail or shared weights inside MegaMoE.
+        # Keep the normal registered MLP including all quantization boundaries.
+        shared = self.ascend_shared_experts
+        assert shared is not None and not inputs.is_gathered
+        main = torch.npu.current_stream()
+        aux = shared_experts_calculation_stream()
+        aux.wait_stream(main)
+        with torch.npu.stream(aux):
+            inputs.hidden_states.record_stream(aux)
+            result = shared.forward(inputs, RoutedMoEMilestones())
+            result.record_stream(main)
+        return result
+
     def _forward_impl(
         self,
         hidden_states: torch.Tensor,
@@ -835,6 +885,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
+        local_overlap = self._can_run_local_shared(shared_experts_input)
         # Runs inside the ``moe_forward`` / ``ascend_moe_forward_shared_sp``
         # custom op, i.e. at runtime outside the compiled graph. Hand the scale
         # to the router here instead of in ``forward``: a write in ``forward``
@@ -842,7 +893,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # router reads the value inside the op, so the first call after a
         # state change would still route with the previous step's factor.
         self._sync_router_routed_scaling_factor(self._megamoe_shared_expert_fused)
-        with self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap):
+        with self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap or local_overlap):
             latent_width = None
             if shared_experts_input is None and self._use_latent_moe_overlap():
                 projection = self.routed_input_transform
@@ -886,6 +937,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 PreparedSharedExpertInput(shared_hidden_states, is_gathered=True)
                 if shared_input_is_gathered
                 else self.ascend_shared_experts.prepare_input_before_routed(shared_hidden_states)
+            )
+            local_output = (
+                self._submit_local_shared(prepared_shared_input)
+                if local_overlap and not prepared_shared_input.is_gathered and not defer_shared_output_wait
+                else None
             )
             router_logits, shared_input_ready, router_output_ready, submitted_gate_up = (
                 self._prepare_router_and_milestones(
@@ -936,6 +992,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # is already contained in routed_out. Skip the standalone
                 # forward to avoid computing it twice.
                 shared_out = None
+            elif local_output is not None:
+                self.ascend_shared_experts.wait_for_output()
+                shared_out = local_output
             elif submitted_gate_up is None:
                 shared_out = self.ascend_shared_experts.forward(
                     prepared_shared_input,

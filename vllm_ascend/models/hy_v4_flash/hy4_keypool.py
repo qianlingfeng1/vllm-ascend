@@ -147,6 +147,45 @@ def supports_decode_keypool(raw, projection, ape, gamma):
     )
 
 
+_PA_Q6_PACKAGES = {
+    "flashinfer_pool_key_indexer": "3cf39114ecd53b590feaf79e7523c28068a4c16428dfc5fe79c728c7cac2ad96",
+    "flashinfer_pool_key_indexer_metadata": "fdbc98ccf72d2c66fc07a557d7d33d260c22725d83dca463ae93282d46248eca",
+}
+
+
+@lru_cache(maxsize=1)
+def _has_pa_q6_pair():
+    """Metadata and PKI must be from the same tested build."""
+    try:
+        from flashinfer import _hy4_pki28 as pair
+    except ImportError:
+        return False
+    if getattr(pair, "PA_Q6_CORE_GROUPS", None) != 28 or getattr(pair, "PACKAGE_IDS", None) != _PA_Q6_PACKAGES:
+        return False
+    from pathlib import Path
+
+    root = Path(pair.__file__).parent / "data/op_packages"
+    for name, package in _PA_Q6_PACKAGES.items():
+        expected = root / package / "packages/vendors" / name
+        if list(root.glob(f"*/packages/vendors/{name}")) != [expected]:
+            return False
+        if not (expected / "op_api/lib/libcust_opapi.so").is_file():
+            return False
+    return True
+
+
+def _supports_pa_q6_28(query, pages, table):
+    # Never relax the general 32-group barrier check for partial waves or other batches.
+    return (
+        query.shape == (6, 16, 128)
+        and table.ndim == 2
+        and table.shape[0] == 1
+        and pages.shape[1] == 16
+        and torch.npu.get_device_properties(query.device).cube_core_num == 28
+        and _has_pa_q6_pair()
+    )
+
+
 def supports_decode_pki(query, pages, table, max_groups, ratio):
     """Check PKI constraints after the batched C8 path has established a 2048-token budget."""
     return (
@@ -161,5 +200,8 @@ def supports_decode_pki(query, pages, table, max_groups, ratio):
         and table.dtype == torch.int32
         and 1 <= table.shape[1] <= PKI_MAX_TABLE_WIDTH
         and 0 <= max_groups <= PKI_MAX_POOLS
-        and _supports_pki_schedule(query.device, query.shape[0], max_groups)
+        and (
+            _supports_pki_schedule(query.device, query.shape[0], max_groups)
+            or _supports_pa_q6_28(query, pages, table)
+        )
     )

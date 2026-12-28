@@ -1,0 +1,56 @@
+{
+  "files": {
+    "csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h": [
+      "bea283fbaf9c3144bb87c03a5f39f92588e033f55b7506c96aa29059c46a196f",
+      "3e20e6ad43c3354985f8254cb6f2f57cd6dfdf49f814534e2dd8117efc039e60"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_storage.h": [
+      "0c6631d2e95f8c3c2457c7f78d01cc87ca42da7d0d1d9d3b13c340ce54e25ba6",
+      "34a4a3f402d3f0d5e798f5fe35f884b03eb2dfa4394f921f14aecc3247809a03"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer/include/pool_key_indexer_tiling.h": [
+      "b9e72333c1a0a19942512604fafda13f54ffdd087e9747d6a26c11f290226c15",
+      "fbf6119a966bff381f5750fcccce480ff9be9d1349ed3cc0e36f04f22a8761a4"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp": [
+      "13af000dedbf27ed0e73919f07be05f70d9ce52a598ef21ce4f0bca9ae9f55f9",
+      "8e25fca4b8e6db2cc114e006ad32624b5dc8977d808d4e07366ef18c5206d6a6"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer.cpp": [
+      "3647d512bc6163fa0cfdc6874a98e40e82db3c32fd98344f0ad1cde86c2fcded",
+      "7d75f6ddb71a89c349f63050d9ff3ac03eb8c47c1acbaaeddacae6f125507a61"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer/op_kernel/pool_key_indexer_general.h": [
+      "b967dbeab6e730a805c8a121750a1eb3801bcf26994d7390a1ff940c21a7b742",
+      "48011d035a2088129aed520f3165fb96ac6958322988c076e56f95010b0a8d80"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/include/pool_key_indexer_metadata_scheduler.h": [
+      "b897cc9763648a2988e1c27995140387312c3320c3097ab2d933474fb0dc511e",
+      "f864fbdd6aefe6951531066184652ec1aaa7a736d112583e1c65e1ffc705b127"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_host/pool_key_indexer_metadata_host.cpp": [
+      "134cd7dde5ebcd35e28140d961023e18cd75fe5931448db7bf36f6dacd78c9d4",
+      "dade93ea5d5b1b6dffaee2e379e8d3db36b5a850e9457a6eaa7c028b99df350f"
+    ],
+    "csrc/kernels/models/hy_v4/pool_key_indexer_metadata/op_kernel/pool_key_indexer_metadata.cpp": [
+      "8a924ce4e32c8152ec68ef45da0c75aa2c08e20d32efdb7ab6fc96c75388448c",
+      "36dc106b4612cff2c0ebad2c971f7ba9278fce47ab99a8a10855ebb6de4e65d5"
+    ],
+    "csrc/recipes/pool_key_indexer.json": [
+      "50be2011094c3bf0e0ee57b04be414e6895f063f29d66d5e279176451dfa8403",
+      "257da9a28afb5f2206867ae144995df0470250e3dcfdfa70979fd09570b73a3c"
+    ],
+    "csrc/recipes/pool_key_indexer_metadata.json": [
+      "aefaaeab6d2d338a3384d80beffc6973922db9402c3d146bd8a1133ca22999d3",
+      "ff901df29bab69964fb721b68d1e95be4aed26733a79bcbf81f6fa94504a2dd8"
+    ]
+  },
+  "old": {
+    "flashinfer_pool_key_indexer": "ace9ad8d6724c9ef4102ddf87f759e1449f33a9143e87ef1ef133bfbfd68f6f9",
+    "flashinfer_pool_key_indexer_metadata": "f14ec9cdfabaf12fbab8ddf03fb0a62c0f01a252b113b4a5c38b064e50cbaa16"
+  },
+  "new": {
+    "flashinfer_pool_key_indexer": "3cf39114ecd53b590feaf79e7523c28068a4c16428dfc5fe79c728c7cac2ad96",
+    "flashinfer_pool_key_indexer_metadata": "fdbc98ccf72d2c66fc07a557d7d33d260c22725d83dca463ae93282d46248eca"
+  }
+}

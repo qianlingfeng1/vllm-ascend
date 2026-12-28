@@ -1,0 +1,4 @@
+pr: 3
+entries:
+  - category: performance
+    text: HY4 Flash on Ascend 950 can reduce long-context decode latency through batched DFly projections, paged index reads and overlapping expert computation. Selecting the optional Pool Key Indexer can change generated tokens compared with Lightning Indexer.

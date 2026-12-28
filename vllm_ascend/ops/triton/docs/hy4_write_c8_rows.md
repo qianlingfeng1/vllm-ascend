@@ -16,6 +16,7 @@ Public host interfaces, including optional defaults and keyword-only controls:
 write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None, *, prefill=False, index_norm=None)
 write_packed_cache_rows(cache, slots, payload, keys, positions)
 write_prefill_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None, *, index_norm=None)
+write_window_caches(payload, scales, rope, slots, ring, physical, cache)
 ```
 
 The table groups parameters shared by the interfaces above; a parameter belongs only to the signatures that declare it. Private JIT arguments are implementation details, not additional host API parameters.
@@ -32,6 +33,24 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 ## Constraints
 
 Cache rows must hold the complete 656-byte C8 payload plus any declared sidecars. Keys require matching positions; INT64 coordinates are packed by bit reinterpretation, not numeric cast. Slots and every source must describe the same token count, and nonnegative slots must remain within allocation. Negative slots leave reserved/history rows unchanged. Capture/replay preserves destination addresses and reads updated slot/position values. Inputs other than cache are read-only. With `index_norm`, returned normalized keys cover every input token, including tokens whose negative slots suppress cache stores. The independent NPU reference checks normalized keys and the full nonzero-initialized cache across two writes, including skipped slots and multi-axis INT64 positions.
+
+### Joint window-cache update
+
+The optional Decode path writes up to 96 SWA rows during graph capture on A5.
+It consumes contiguous E4M3 payloads of 512 elements per row, four contiguous
+FP32 scales per row, and BF16 rotary vectors of shape [N,64] with unit last
+stride. Programs process independent groups of 128 payload values, rotary
+vectors and scales. The FP32 product is rounded to BF16 before the ring store.
+The packed copy preserves the payload bytes and zeroes any unused tail.
+
+`slots` and `physical` are separate contiguous int32 or int64 vectors of N
+slots. Live destinations must be unique in each vector. Ring page zero is
+reserved. A negative slot skips that store, independently of the other map.
+`ring` is a contiguous BF16 matrix with 576 columns. `cache` is a contiguous
+matrix with 656 to 1168 one-byte columns, aligned to int32 words. Width and
+rotary stride are compile-time layout parameters. The wrapper returns True if
+both writes were issued. Otherwise it leaves both tensors untouched and the
+caller uses the individual writers. History import precedes either path.
 
 ### JIT specialization and graph lifetime
 
@@ -65,3 +84,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
 Operator/CPU checks do not establish an end-to-end accuracy score or a model-performance improvement. Full-model qualification is tracked in [#26083](https://github.com/vllm-project/vllm-ascend/issues/26083), with exact execution revisions and pending gates. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+
+[Window writer tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_window_writes.py)
+compare all bytes of both caches against the separate updates after each
+replay, including negative slots, strided rotary vectors and nonfinite values.

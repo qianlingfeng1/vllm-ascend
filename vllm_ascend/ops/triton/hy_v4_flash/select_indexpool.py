@@ -28,6 +28,7 @@ def prepare_paged_indexpool_selection(
     budget=BUDGET,
     fuse_postprocess=False,
     use_pki=False,
+    fuse_pa_rows=False,
 ):
     from cann_ops_transformer import ops
 
@@ -47,6 +48,10 @@ def prepare_paged_indexpool_selection(
             layout_k="PA_BBND",
             backend="ascendc",
         )
+        if fuse_pa_rows and quantized:
+            from ._pki_rowmask import mark_pa_rows
+
+            return mark_pa_rows((lengths, residual, metadata), visible, num_heads, head_dim, ratio, budget)
         return lengths, residual, metadata
 
     # CANN aligns Q to the right edge of the captured query window. A trailing
@@ -152,7 +157,11 @@ def select_pages(
                 out=out,
                 backend="ascendc",
             )
-            # PKI metadata encodes lengths, not the individual padded query rows.
+            from ._pki_rowmask import MaskedPA
+
+            if isinstance(selection_state, MaskedPA):
+                return indices
+            # Stock PKI metadata encodes lengths only.
             # Mask in place so a bound DFly snapshot sees the same IDs as paged QSFA.
             return indices.masked_fill_(visible[..., None] < 0, -1)
         groups, _ = ops.quant_lightning_indexer(

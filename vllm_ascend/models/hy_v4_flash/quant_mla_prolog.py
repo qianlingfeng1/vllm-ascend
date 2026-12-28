@@ -61,9 +61,13 @@ def prepare(layer, previous=None):
         previous["gamma_k"].copy_(gamma_k)
         return previous
     device = weights[0].device
+    from ._decode_qml28.runtime import prepare as prepare_window
+
+    window = prepare_window(device)
     # This buffer holds only the current tokens. Persistent KV remains in the C8 pool.
     return dict(
         op=quant_mla_prolog,
+        window_program=window,
         weights=weights,
         scales=scales,
         gamma=gamma,
@@ -76,11 +80,14 @@ def prepare(layer, previous=None):
     )
 
 
-def project(layer, hidden):
+def project(layer, hidden, prepared=None):
     state = layer._hy4_quant_prolog
     n = hidden.shape[0]
-    x, scale = torch_npu.npu_dynamic_mx_quant(hidden.contiguous(), dst_type=torch.float8_e4m3fn, scale_alg=0)
-    q, _, _, _ = state["op"](
+    if prepared is None:
+        x, scale = torch_npu.npu_dynamic_mx_quant(hidden.contiguous(), dst_type=torch.float8_e4m3fn, scale_alg=0)
+    else:
+        x, scale = prepared.quantized, prepared.scale
+    args = (
         x,
         *state["weights"],
         layer._decode_key_projection,
@@ -90,11 +97,17 @@ def project(layer, hidden):
         state["gamma_k"],
         state["cache"],
         state["slots"][:n],
-        1,
-        0,
-        rope_mode=0,
-        return_qr=False,
-        norm_eps=state["eps"],
     )
+    window = state.get("window_program")
+    if window is not None:
+        from ._decode_qml28.runtime import run, supported
+
+        if not supported(layer, state, x, scale):
+            window = None
+    if window is None:
+        q, _, _, _ = state["op"](*args, 1, 0, rope_mode=0, return_qr=False, norm_eps=state["eps"])
+    else:
+        logger.info_once("HY4 SWA QML28 selected for six-row graph capture.")
+        q = run(window, args, state["eps"])[0]
     kv = state["cache"].reshape(-1, 576)[:n]
     return q[:, :, :512], q[:, :, 512:], kv[:, :512], kv[:, 512:]

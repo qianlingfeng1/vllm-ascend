@@ -8,6 +8,18 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+def _bounded_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Avoid wide NPU TopK in the local sparse Prefill fallback.
+
+    Keep the FP32 scores and the input column order for ties. Do not change
+    graph Decode, C8/PKI, or the small full-recall case.
+    """
+    if scores.shape[-1] <= max(k, 2048) or k == 0:
+        return scores.topk(k, dim=-1)
+    values, indices = scores.sort(dim=-1, descending=True, stable=True)
+    return values[:, :k], indices[:, :k]
+
+
 def sparse_candidates(query, weights, keys, positions, ratio, history_budget):
     """Recall complete groups and the causally visible part of the current group."""
     offsets = torch.arange(ratio, device=positions.device)
@@ -23,7 +35,10 @@ def sparse_candidates(query, weights, keys, positions, ratio, history_budget):
         groups = torch.arange(num_groups, device=keys.device)
         scores = scores.masked_fill(groups >= group_at_query[:, None], -torch.inf)
         count = min(history_budget, num_groups)
-        scores, selected = scores.topk(count, dim=-1)
+        if scores.device.type == "npu":
+            scores, selected = _bounded_topk(scores, count)
+        else:
+            scores, selected = scores.topk(count, dim=-1)
         selected = selected.masked_fill(scores == -torch.inf, num_groups)
         selected = selected.sort(dim=-1).values
         history = selected.unsqueeze(-1) * ratio + offsets
