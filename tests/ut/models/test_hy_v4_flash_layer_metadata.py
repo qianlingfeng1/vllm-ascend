@@ -19,6 +19,8 @@ def metadata(prefill=False, starts=(0, 2)):
         (starts[-1],),
         torch.empty(0),
         torch.empty(0),
+        query_start_loc=torch.tensor(starts),
+        seq_lens=torch.tensor([starts[-1]]),
         precise_decode_reqs=(not prefill,),
         prefill_reqs=(prefill,),
     )

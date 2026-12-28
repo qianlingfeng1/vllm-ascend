@@ -175,8 +175,9 @@ def test_expanded_window_prefill_uses_physical_page_size():
     sink = torch.zeros(64, device="npu")
     meta = SimpleNamespace(
         prefill_reqs=[True, True],
-        query_start_loc=[0, queries, rows],
-        seq_lens=[prefix + queries for prefix in prefixes],
+        query_start_loc_cpu=[0, queries, rows],
+        query_start_loc=torch.tensor([0, queries, rows], dtype=torch.int32, device="npu"),
+        seq_lens_cpu=[prefix + queries for prefix in prefixes],
         expanded_window_plan=None,
     )
 

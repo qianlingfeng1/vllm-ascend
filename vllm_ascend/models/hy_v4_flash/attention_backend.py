@@ -63,20 +63,29 @@ from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 @dataclass
 class FlashAttentionMetadata:
-    query_start_loc: tuple[int, ...]
-    seq_lens: tuple[int, ...]
+    query_start_loc_cpu: tuple[int, ...]
+    seq_lens_cpu: tuple[int, ...]  # CPU bounds for speculative decode, exact lengths for prefill
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    # Both execution modes retain the runner's device views, including rejection corrections.
+    query_start_loc: torch.Tensor
+    seq_lens: torch.Tensor
     precise_decode_reqs: tuple[bool, ...] = ()
-    decode_seq_lens: torch.Tensor | None = None
+    graph_decode: bool = False
     prefill_reqs: tuple[bool, ...] = ()
-    query_start_loc_device: torch.Tensor | None = None
     expanded_window_plan: tuple | None = None
     flashmla_request_slots: torch.Tensor | None = None
     flashmla_request_slots_cpu: tuple[int, ...] = ()
     flashmla_seed_reqs: tuple[bool, ...] = ()
     flashmla_seed_flags: torch.Tensor | None = None
-    flashmla_seq_lens: torch.Tensor | None = None
+    # Completed prompt tokens are a guaranteed prefix, even after draft rejection.
+    eager_prompt_tokens_cpu: tuple[int, ...] | None = None
+    eager_query_rows: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+    uniform_eager: bool = False
+
+    @property
+    def batched_decode(self) -> bool:
+        return self.graph_decode or self.uniform_eager
 
 
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:
@@ -154,15 +163,15 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
             seq_lens,
             meta.block_table_tensor,
             meta.slot_mapping,
-            precise_decode_reqs,
+            query_start_loc=meta.query_start_loc,
+            seq_lens=meta.seq_lens,
+            precise_decode_reqs=precise_decode_reqs,
             prefill_reqs=prefill_reqs,
-            query_start_loc_device=getattr(meta, "query_start_loc", None),
-            flashmla_seq_lens=getattr(meta, "seq_lens", None),
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
         metadata = self.build(0, common_attn_metadata)
-        metadata.decode_seq_lens = common_attn_metadata.seq_lens
+        metadata.graph_decode = True
         return metadata
 
 
@@ -202,24 +211,24 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
     ):
         cache = layer.kv_cache.view(-1, layer.cache_width)
         block_size = layer.kv_cache.shape[2]
-        num_tokens = meta.query_start_loc[-1]
+        num_tokens = meta.query_start_loc_cpu[-1]
         if not num_tokens:
             return out
         snapshot = layer.topk_snapshot
         if snapshot is not None:
             snapshot[:num_tokens].fill_(-1)
-        full_graph = meta.decode_seq_lens is not None
+        batched_decode = meta.batched_decode
         projected_index = None
         index_stream = None
         if (
             reuse_prefill_output
             and layer.use_cann_prefill
             and layer.fuse_c8_qk
-            and not full_graph
+            and not batched_decode
             and layer.indexer is not None
             and q_c is not None
             and num_tokens >= 2048
-            and any((length - 1) // layer.indexer.ratio > layer.indexer.budget for length in meta.seq_lens)
+            and any((length - 1) // layer.indexer.ratio > layer.indexer.budget for length in meta.seq_lens_cpu)
         ):
             from .attention import _prefill_index_projection_stream
 
@@ -239,13 +248,17 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             k_pe,
             positions,
             num_tokens,
-            full_graph=full_graph,
+            full_graph=batched_decode,
         )
-        if not full_graph and getattr(layer, "flashmla_cache", None) is not None and meta.flashmla_request_slots_cpu:
+        if (
+            not batched_decode
+            and getattr(layer, "flashmla_cache", None) is not None
+            and meta.flashmla_request_slots_cpu
+        ):
             from .flashmla import seed_cache
 
             seed_cache(layer, cache, meta, block_size)
-        if getattr(layer, "use_expanded_window_prefill", False) and not full_graph and snapshot is None:
+        if getattr(layer, "use_expanded_window_prefill", False) and not batched_decode and snapshot is None:
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_expanded_window
 
             value = attend_expanded_window(
@@ -267,8 +280,8 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 out[:num_tokens].copy_(value)
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
-        if full_graph:
-            _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
+        if batched_decode:
+            _forward_decode_batched(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
             return out
 
         if keys is not None and layer.incremental_index_pool:
@@ -277,11 +290,13 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import refresh_pages
 
             scales = layer.decode_index_scales
-            for request, length in enumerate(meta.seq_lens):
+            for request, length in enumerate(meta.seq_lens_cpu):
+                if getattr(meta, "eager_prompt_tokens_cpu", None) is not None and not meta.prefill_reqs[request]:
+                    continue
                 # Mooncake leaves a prompt token for the consumer to replay.
                 # Seed derived pages here after import, then write only newly
                 # completed groups in eager Decode and captured Decode.
-                if meta.query_start_loc[request + 1] > meta.query_start_loc[request] and (
+                if meta.query_start_loc_cpu[request + 1] > meta.query_start_loc_cpu[request] and (
                     scales is None or not meta.prefill_reqs or meta.prefill_reqs[request]
                 ):
                     refresh_pages(
@@ -397,9 +412,9 @@ def _needs_index_scores(layer, seq_len):
 
 
 def _encode_eager_index_queries(layer, meta, cache, hidden, q_c, positions, query, all_prefill, *, projected=None):
-    if layer.indexer is None or not any(_needs_index_scores(layer, length) for length in meta.seq_lens):
+    if layer.indexer is None or not any(_needs_index_scores(layer, length) for length in meta.seq_lens_cpu):
         return None, None, False
-    count = meta.query_start_loc[-1] if projected is not None else query.shape[0]
+    count = meta.query_start_loc_cpu[-1] if projected is not None else query.shape[0]
     inputs = (hidden[:count], q_c[:count], positions[..., :count])
     if not all_prefill:
         query_rows, weights = layer.indexer.encode_queries(*inputs)
@@ -411,7 +426,7 @@ def _encode_eager_index_queries(layer, meta, cache, hidden, q_c, positions, quer
         and cache.dtype == torch.uint8
         and any(
             stop - start >= QUERY_CHUNK and seq_len - (stop - start) >= (layer.indexer.budget + 1) * layer.indexer.ratio
-            for seq_len, start, stop in zip(meta.seq_lens, meta.query_start_loc, meta.query_start_loc[1:])
+            for seq_len, start, stop in zip(meta.seq_lens_cpu, meta.query_start_loc_cpu, meta.query_start_loc_cpu[1:])
         )
     )
     query_rows, weights = layer.indexer.encode_queries(
@@ -561,8 +576,8 @@ def _attend_eager(
     index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
         layer, meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
     )
-    for i, seq_len in enumerate(meta.seq_lens):
-        start, stop = meta.query_start_loc[i : i + 2]
+    for i, seq_len in enumerate(meta.seq_lens_cpu):
+        start, stop = meta.query_start_loc_cpu[i : i + 2]
         if start == stop:
             continue
         if getattr(layer, "native_decode_attention", False) and meta.prefill_reqs and not meta.prefill_reqs[i]:
@@ -1029,7 +1044,7 @@ def _attend_decode_request(
     layer,
     meta,
     request,
-    seq_len,
+    host_bound: int,
     cache,
     block_size,
     query,
@@ -1039,16 +1054,66 @@ def _attend_decode_request(
     index_weight,
     position_ndim,
 ):
-    start, stop = meta.query_start_loc[request : request + 2]
+    start, stop = meta.query_start_loc_cpu[request : request + 2]
     count = stop - start
-    visible = torch.arange(seq_len - count, seq_len, device=query.device)
     table = meta.block_table[request]
+    prompt_cpu = getattr(meta, "eager_prompt_tokens_cpu", None)
+    query_rows = getattr(meta, "eager_query_rows", ())
+    dynamic = request < len(query_rows)
+    if dynamic:
+        token_ids, live = query_rows[request]
+        query = query.index_select(0, token_ids)
+        if index_query is not None:
+            index_query = index_query.index_select(0, token_ids)
+            index_weight = index_weight.index_select(0, token_ids)
+        count = token_ids.numel()
+        start, stop = 0, count
+
+    def store(target, value):
+        if dynamic:
+            previous = target.index_select(0, token_ids)
+            mask = live.view((-1,) + (1,) * (previous.ndim - 1))
+            value = value.reshape_as(previous).to(previous.dtype)
+            target.index_copy_(0, token_ids, torch.where(mask, value, previous))
+        else:
+            target[start:stop].copy_(value.reshape_as(target[start:stop]))
+
+    # Host bounds size the work. Only the device knows the corrected KV end.
+    device_end = meta.seq_lens[request : request + 1].long()
+    visible = device_end + torch.arange(-count, 0, device=query.device)
+    if prompt_cpu is not None:
+        host_bound = min(host_bound, layer.max_model_len)
+        if dynamic:
+            visible.masked_fill_(~live | (meta.slot_mapping.index_select(0, token_ids) < 0), -1)
+        else:
+            visible.masked_fill_(meta.slot_mapping[start:stop] < 0, -1)
+        if layer.indexer is not None and layer.incremental_index_pool:
+            history = device_end - (live.sum(0, keepdim=True) if dynamic else count)
+            # Slots after the last live query must not close a group or
+            # overwrite its scale. An entirely padded row has no history.
+            device_end = visible.amax(0, keepdim=True) + 1
+            history = torch.minimum(history, device_end)
+            if layer.decode_index_pages is not None and meta.flashmla_seed_reqs[request]:
+                from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
+
+                seed_history(
+                    cache,
+                    layer.decode_index_pages,
+                    table.unsqueeze(0),
+                    history.view(1),
+                    device_end.new_ones(1, dtype=torch.int32),
+                    block_size,
+                    0,
+                    layer.indexer.ratio,
+                    scales=layer.decode_index_scales,
+                )
+            _update_decode_pool(layer, cache, table, block_size, device_end, count, position_ndim, history_len=history)
     if layer.indexer is None:
         selected = window_candidates(visible, min(layer.window, layer.max_model_len))
     elif (
         layer.decode_index_scales is not None
         and count <= PAGED_C8_MAX_QUERIES
-        and (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget
+        and (host_bound - 1) // layer.indexer.ratio > layer.indexer.budget
         and index_query.is_contiguous()
         and index_weight.is_contiguous()
     ):
@@ -1066,23 +1131,36 @@ def _attend_decode_request(
             budget=layer.indexer.budget,
         )[0]
         logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
-    elif (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget:
+    elif (host_bound - 1) // layer.indexer.ratio > layer.indexer.budget:
         ratio = layer.indexer.ratio
-        pool = _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim, full_graph=False)
+        pool = _read_decode_pool(
+            layer,
+            cache,
+            table,
+            block_size,
+            host_bound,
+            position_ndim,
+            full_graph=False,
+            device_end=device_end,
+        )
         selected = _score_decode_pool(layer, index_query[start:stop], index_weight[start:stop], pool, visible)
         dense = _dense_decode_candidates(visible, selected.shape[-1])
         selected = torch.where((visible // ratio > layer.indexer.budget)[:, None], selected, dense)
     else:
-        width = min(seq_len, (layer.indexer.budget + 1) * layer.indexer.ratio)
+        width = min(host_bound, (layer.indexer.budget + 1) * layer.indexer.ratio)
         selected = _dense_decode_candidates(visible, width)
     if layer.topk_snapshot is not None:
-        layer.topk_snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+        store(layer.topk_snapshot[:, : selected.shape[-1]], selected)
+    compact = None
     if count == 1 and selected.shape[-1] == 2048 and _can_use_single_query_compact_c8(layer, query):
-        context = _compact_c8_context(
+        compact = _compact_c8_context(
             layer, query[start:stop], cache, table.unsqueeze(0), block_size, selected.unsqueeze(0)
         )
-        out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
-        return
+        if prompt_cpu is None or not meta.precise_decode_reqs or prompt_cpu[request] >= 2047:
+            store(out, _head_bmm(compact, wv))
+            return
+        # The host bound may cross 2048 after a rejection. Only the device
+        # knows whether the short-query or compact result is authoritative.
     if _can_gather_decode_rows(layer, cache, query.dtype):
         rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
     else:
@@ -1094,11 +1172,13 @@ def _attend_decode_request(
         layer.learnable_sink_param,
         layer.scale,
     )
-    out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
+    if compact is not None:
+        context = torch.where(visible[:, None, None] >= 2047, compact, context)
+    store(out, _head_bmm(context, wv))
 
 
-def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
-    seq_lens = meta.decode_seq_lens
+def _forward_decode_batched(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
+    seq_lens = meta.seq_lens
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
     if (
@@ -1290,6 +1370,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if batch_sparse:
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
     refresh = getattr(layer, "pool_refresh", None)
+    if getattr(meta, "uniform_eager", False) and meta.flashmla_seed_flags is None:
+        refresh = None
     if refresh is not None and layer.decode_index_pages is not None:
         from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import seed_history
 
@@ -1643,17 +1725,19 @@ def _dense_decode_candidates(visible, width):
 
 
 def _update_decode_pool(
-    layer, cache, table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache=None
+    layer, cache, table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache=None, history_len=None
 ):
     ratio = layer.indexer.ratio
-    first = (seq_len - num_queries).clamp_min(0) // ratio
+    first = (seq_len - num_queries if history_len is None else history_len).clamp_min(0) // ratio
     end = seq_len // ratio
     # A width-q decode can close at most ceil(q / ratio) groups.
     width = ((num_queries + ratio - 1) // ratio) * ratio
     history = first * ratio + torch.arange(width, device=seq_len.device)
     history = history.masked_fill(history >= end * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
-    keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True, decode_factor_cache=decode_factor_cache)
+    keys = layer.indexer.encode_keys(
+        raw, key_pos, full_graph=history_len is None, decode_factor_cache=decode_factor_cache
+    )
     _write_decode_pool(layer, cache, table, keys, first, end, block_size)
 
 
@@ -1695,11 +1779,21 @@ def _write_decode_pool(layer, cache, table, keys, first, end, block_size):
 
 
 def _read_decode_pool(
-    layer, cache, table, block_size, seq_len, position_ndim, *, full_graph=True, decode_factor_cache=None
+    layer,
+    cache,
+    table,
+    block_size,
+    seq_len,
+    position_ndim,
+    *,
+    full_graph=True,
+    decode_factor_cache=None,
+    device_end=None,
 ):
     ratio = layer.indexer.ratio
-    end = seq_len // ratio
-    groups = layer.max_model_len // ratio if full_graph else end
+    end = (seq_len if device_end is None else device_end) // ratio
+    groups = (layer.max_model_len if full_graph else seq_len) // ratio
+    bounded = full_graph or device_end is not None
     if layer.incremental_index_pool:
         keys = torch.empty(
             (groups, INDEX_DIM),
@@ -1707,11 +1801,11 @@ def _read_decode_pool(
             device=cache.device,
         )
         layer.ops.copy_pool_keys(
-            cache, table, keys, 0, block_size, ratio, write=False, end_group=end if full_graph else None
+            cache, table, keys, 0, block_size, ratio, write=False, end_group=end if bounded else None
         )
         return keys
     history = torch.arange(groups * ratio, device=cache.device)
-    if full_graph:
+    if bounded:
         history = history.masked_fill(history >= end * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
     return layer.indexer.encode_keys(raw, key_pos, full_graph=full_graph, decode_factor_cache=decode_factor_cache)

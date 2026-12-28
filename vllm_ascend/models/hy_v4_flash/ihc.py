@@ -95,7 +95,7 @@ def _inverse_rms(
     # the single-row decode. Reduce decode rows separately and keep the
     # original batch reduction for any prefill rows.
     row_end = row_offset + x.shape[0]
-    has_padding = row_end > batch.query_start_loc[-1]
+    has_padding = row_end > batch.query_start_loc_cpu[-1]
     default = None if all(batch.precise_decode_reqs) and not has_padding else squares.mean(-1, keepdim=True)
     if (
         mean_workers
@@ -103,12 +103,14 @@ def _inverse_rms(
         and x.dtype == torch.float32
         and x.ndim == 2
         and x.shape[1] == 12288
-        and batch.query_start_loc[0] <= row_offset
-        and len(batch.query_start_loc) == len(batch.precise_decode_reqs) + 1
+        and batch.query_start_loc_cpu[0] <= row_offset
+        and len(batch.query_start_loc_cpu) == len(batch.precise_decode_reqs) + 1
     ):
         precise_rows = [
             row
-            for start, stop, precise in zip(batch.query_start_loc, batch.query_start_loc[1:], batch.precise_decode_reqs)
+            for start, stop, precise in zip(
+                batch.query_start_loc_cpu, batch.query_start_loc_cpu[1:], batch.precise_decode_reqs
+            )
             if precise
             for row in range(max(0, start - row_offset), min(x.shape[0], stop - row_offset))
         ]
@@ -118,7 +120,9 @@ def _inverse_rms(
             return (means + eps).rsqrt()
 
     means = []
-    for start, stop, precise in zip(batch.query_start_loc, batch.query_start_loc[1:], batch.precise_decode_reqs):
+    for start, stop, precise in zip(
+        batch.query_start_loc_cpu, batch.query_start_loc_cpu[1:], batch.precise_decode_reqs
+    ):
         start = max(0, start - row_offset)
         stop = min(x.shape[0], stop - row_offset)
         if start >= stop:
@@ -128,7 +132,7 @@ def _inverse_rms(
         else:
             means.append(cast(torch.Tensor, default)[start:stop])
     if has_padding:
-        means.append(cast(torch.Tensor, default)[max(0, batch.query_start_loc[-1] - row_offset) :])
+        means.append(cast(torch.Tensor, default)[max(0, batch.query_start_loc_cpu[-1] - row_offset) :])
     return (torch.cat(means, dim=0) + eps).rsqrt()
 
 
@@ -164,9 +168,9 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             is_decode_batch(batch)
             and bool(batch.precise_decode_reqs)
             and all(batch.precise_decode_reqs)
-            and bool(batch.query_start_loc)
-            and batch.query_start_loc[0] == 0
-            and batch.query_start_loc[-1] == x.shape[0]
+            and bool(batch.query_start_loc_cpu)
+            and batch.query_start_loc_cpu[0] == 0
+            and batch.query_start_loc_cpu[-1] == x.shape[0]
         )
 
     def forward(self, x):

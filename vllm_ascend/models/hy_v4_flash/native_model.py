@@ -347,7 +347,7 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         return (
             getattr(self, "_use_mega_mhc_decode", False)
             and meta is not None
-            and meta.decode_seq_lens is not None
+            and meta.graph_decode
             and not is_prefill_batch(meta)
         )
 
@@ -629,7 +629,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         stream.wait_stream(compute_stream)
         with torch.npu.stream(stream):
             hashes = self._prepare_engram_hashes(input_ids, lookback, layer_name)
-            for tensor in (input_ids, lookback, batch.query_start_loc_device):
+            for tensor in (input_ids, lookback, batch.query_start_loc):
                 if tensor is not None and tensor.device == input_ids.device:
                     tensor.record_stream(stream)
             outputs = {}

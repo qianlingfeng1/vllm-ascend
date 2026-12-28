@@ -36,7 +36,7 @@ def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkey
     batch = SimpleNamespace(
         prefill_reqs=(case == "prefill",),
         precise_decode_reqs=(case != "imprecise",),
-        query_start_loc=(0, 5 if case == "padding" else 6),
+        query_start_loc_cpu=(0, 5 if case == "padding" else 6),
     )
     monkeypatch.setattr(ihc, "HAS_TRITON", True)
     monkeypatch.setattr(ihc, "is_950", lambda: True)
@@ -54,7 +54,7 @@ def test_ihc_decode_configuration_is_automatic(monkeypatch):
 
 
 def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
-    metadata = SimpleNamespace(query_start_loc=(0, 7, 11), precise_decode_reqs=(False, True))
+    metadata = SimpleNamespace(query_start_loc_cpu=(0, 7, 11), precise_decode_reqs=(False, True))
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda layer_name=None: metadata)
     rows = torch.arange(16 * 33, dtype=torch.float32).view(16, 33) / 7
     eps = 1e-5
@@ -127,7 +127,7 @@ def test_mega_mhc_batch_dispatch(monkeypatch, mode, tokens, prefill_reqs, length
     layer._use_mega_mhc_decode = mode == "decode"
     layer._use_mega_mhc_prefill = mode == "prefill"
     layer.self_attn = SimpleNamespace(layer_name="layer")
-    metadata = SimpleNamespace(prefill_reqs=prefill_reqs, decode_seq_lens=lengths)
+    metadata = SimpleNamespace(prefill_reqs=prefill_reqs, graph_decode=lengths is not None)
     monkeypatch.setattr(model, "get_flash_attention_metadata", lambda name: metadata)
     hidden = torch.empty(tokens, 4, 3072, dtype=torch.bfloat16)
     assert layer._can_use_mega_mhc(hidden) is expected

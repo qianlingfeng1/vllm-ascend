@@ -6,18 +6,36 @@ import ast
 import runpy
 import sys
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from torch.nn.functional import pad
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.ut.attention.test_flashmla_dcp import runtime
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+class _NoScalarReads(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        # Includes Python if, min/max and integer indexing with a device scalar.
+        if func is torch.ops.aten._local_scalar_dense.default:
+            raise AssertionError("unexpected scalar read")
+        return func(*args, **(kwargs or {}))
+
+
+@contextmanager
+def _no_host_reads():
+    with pytest.MonkeyPatch.context() as patch, _NoScalarReads():
+        for name in ("cpu", "numpy", "tolist"):
+            patch.setattr(torch.Tensor, name, Mock(side_effect=AssertionError(f"unexpected {name}")))
+        yield
 
 
 def _module(monkeypatch, name, **attrs):
@@ -28,14 +46,14 @@ def _module(monkeypatch, name, **attrs):
 
 
 def _top_level_function(path, name, scope):
-    tree = ast.parse((ROOT / path).read_text())
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), path, "exec"), scope)
     return scope[name]
 
 
 def _class_methods(path, name, base, methods, scope):
-    tree = ast.parse((ROOT / path).read_text())
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
     cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
@@ -134,15 +152,15 @@ class TestHY4FlashMLA(unittest.TestCase):
         if live is None:
             live = torch.ones(batch, queries, dtype=torch.bool)
         return SimpleNamespace(
-            query_start_loc=tuple(range(0, batch * queries + 1, queries)),
-            seq_lens=tuple(lengths),
-            decode_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+            query_start_loc_cpu=tuple(range(0, batch * queries + 1, queries)),
+            seq_lens_cpu=tuple(lengths),
+            query_start_loc=torch.arange(batch + 1, dtype=torch.int32) * queries,
             slot_mapping=torch.where(live.flatten(), 1, -1),
             block_table=torch.zeros(batch, 1, dtype=torch.int32),
             flashmla_request_slots=torch.tensor(requests, dtype=torch.int32),
             flashmla_request_slots_cpu=tuple(requests),
             prefill_reqs=(),
-            flashmla_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+            seq_lens=torch.tensor(lengths, dtype=torch.int32),
         )
 
     def test_request_rings_are_bounded_independent_and_keep_capture_addresses(self):
@@ -189,11 +207,12 @@ class TestHY4FlashMLA(unittest.TestCase):
         raw[1:701, :656] = packed
         table = torch.tensor([[0, 7, 4, 3, 9, 2, 5, 1, 8, 6, 10]], dtype=torch.int32)
         admission = SimpleNamespace(
-            seq_lens=(660,),
-            query_start_loc=(0, 1),
+            seq_lens_cpu=(660,),
+            query_start_loc_cpu=(0, 1),
+            query_start_loc=torch.tensor((0, 1), dtype=torch.int32),
             block_table=table,
             flashmla_request_slots_cpu=(2,),
-            flashmla_seq_lens=torch.tensor([650], dtype=torch.int32),
+            seq_lens=torch.tensor([650], dtype=torch.int32),
             slot_mapping=torch.ones(1, dtype=torch.int64),
         )
         self.api.seed_cache(layer, raw, admission, 64)
@@ -223,8 +242,8 @@ class TestHY4FlashMLA(unittest.TestCase):
 
         # A different short request reuses state slot 2 and the same C8 pages.
         raw[:, :512] = 0
-        admission.seq_lens = (30,)  # CPU async upper bound exceeds the exact device length.
-        admission.flashmla_seq_lens.fill_(20)
+        admission.seq_lens_cpu = (30,)  # CPU async upper bound exceeds the exact device length.
+        admission.seq_lens.fill_(20)
         self.api.seed_cache(layer, raw, admission, 64)
         new_slots = (1 + 2 * 6) * 128 + torch.arange(20)
         self.assertEqual(layer.flashmla_cache.view(-1, 576)[new_slots, :512].count_nonzero(), 0)
@@ -248,7 +267,7 @@ class TestHY4FlashMLA(unittest.TestCase):
             for request, used in enumerate((6, 3, 0)):
                 for row in range(used):
                     token = request * 6 + row
-                    end = meta.seq_lens[request] - 6 + row + 1
+                    end = meta.seq_lens_cpu[request] - 6 + row + 1
                     positions = torch.arange(max(0, end - 512), end)
                     pages = 1 + int(meta.flashmla_request_slots[request]) * 6 + (positions // 128) % 6
                     kv = layer.flashmla_cache[pages, positions % 128, 0].float()
@@ -259,12 +278,13 @@ class TestHY4FlashMLA(unittest.TestCase):
         self.assertEqual(self.public.metadata_op.call_count, 1)
         plan = next(iter(layers[0].flashmla_plans.values()))
         self.assertIs(plan, next(iter(layers[1].flashmla_plans.values())))
+        self.assertEqual(plan.cu.data_ptr(), meta.query_start_loc.data_ptr())
         self.assertEqual(plan.cache_lens.tolist(), [596, 617, 0])
         self.assertEqual(plan.used_q.tolist(), [6, 3, 0])
         self.assertEqual(plan.block_table.shape, (3, 6))
         self.assertEqual(plan.block_table[2].count_nonzero(), 0)
         self.forward.additional_kwargs = {}
-        meta.decode_seq_lens.add_(1)
+        meta.seq_lens.add_(1)
         self.api.attend_window(layers[0], meta, q)
         self.assertEqual(self.public.metadata_op.call_count, 2)
 
@@ -282,12 +302,13 @@ class TestHY4FlashMLA(unittest.TestCase):
         raw.view(-1, 1000)[:, :656] = packed
         layers = [self.layer(raw), self.layer(raw.clone())]
         meta = SimpleNamespace(
-            seq_lens=(700, 600, 0),
-            query_start_loc=(0, 6, 7, 7),
+            seq_lens_cpu=(700, 600, 0),
+            query_start_loc_cpu=(0, 6, 7, 7),
+            query_start_loc=torch.tensor((0, 6, 7, 7), dtype=torch.int32),
             block_table=torch.stack((torch.arange(12), torch.arange(12, 24), torch.zeros(12))).int(),
             flashmla_request_slots_cpu=(2, 0, -1),
             flashmla_seed_reqs=(False, True, False),
-            flashmla_seq_lens=torch.tensor([700, 600, 0]),
+            seq_lens=torch.tensor([700, 600, 0]),
             slot_mapping=torch.tensor([1, 1, 1, -1, -1, -1, 1]),
         )
         for layer in layers:
@@ -358,18 +379,19 @@ class TestHY4FlashMLA(unittest.TestCase):
                 )
                 layer.kv_cache.view(-1, 1000)[:total, :656] = packed
                 admission = SimpleNamespace(
-                    seq_lens=(ring_tokens,),
-                    query_start_loc=(0, 1),
+                    seq_lens_cpu=(ring_tokens,),
+                    query_start_loc_cpu=(0, 1),
+                    query_start_loc=torch.tensor((0, 1), dtype=torch.int32),
                     block_table=torch.arange(40, dtype=torch.int32)[None],
                     flashmla_request_slots_cpu=(1,),
-                    flashmla_seq_lens=torch.tensor([ring_tokens], dtype=torch.int32),
+                    seq_lens=torch.tensor([ring_tokens], dtype=torch.int32),
                     slot_mapping=torch.ones(1, dtype=torch.int64),
                 )
                 self.api.seed_cache(layer, layer.kv_cache.view(-1, 1000), admission, page)
                 meta = self.metadata([ring_tokens + 6], 6, [1])
                 for start in range(ring_tokens, 3 * ring_tokens, 6):
                     self.forward.additional_kwargs = {}
-                    meta.decode_seq_lens.fill_(start + 6)
+                    meta.seq_lens.fill_(start + 6)
                     self.api.write_cache(
                         layer, meta, payload[start : start + 6], rope[start : start + 6], scales[start : start + 6]
                     )
@@ -389,13 +411,17 @@ class TestHY4FlashMLA(unittest.TestCase):
             def prepare_attn(self, *args, **kwargs):
                 return {"layer": meta}
 
+            def remove_request(self, req_id):
+                pass
+
         mode = SimpleNamespace(FULL=1, NONE=0)
         model_cls = _class_methods(
             "vllm_ascend/models/hy_v4_flash/engram.py",
             "FlashModelState",
             ModelBase,
-            {"prepare_attn"},
+            {"prepare_attn", "remove_request"},
             {
+                "BATCH_VERIFY_MAX_QUERIES": 6,
                 "torch": torch,
                 "CUDAGraphMode": mode,
                 "flash_metadata_batch": nullcontext,
@@ -422,19 +448,307 @@ class TestHY4FlashMLA(unittest.TestCase):
             model.prepare_attn(batch, mode.FULL)
             self.assertEqual(meta.flashmla_seed_flags.tolist(), [cold])
             self.assertEqual(meta.flashmla_seed_flags.data_ptr(), address)
-            self.assertEqual(meta.seq_lens, (900,))  # Graph path never synchronizes GPU lengths to CPU.
+            self.assertEqual(meta.seq_lens_cpu, (900,))  # Graph path never synchronizes GPU lengths to CPU.
         gap = SimpleNamespace(**vars(batch))
         gap.num_reqs, gap.req_ids, gap.idx_mapping_np = 0, [], []
         gap.idx_mapping = torch.empty(0, dtype=torch.int32)
         model.prepare_attn(gap, mode.FULL)
         model.prepare_attn(batch, mode.FULL)
         self.assertEqual(meta.flashmla_seed_flags.tolist(), [True])
-        # Naturally eager mixed/Prefill batches still receive exact CPU lengths.
+        # A prompt chunk ends at the completed prefix plus the query width.
         meta.prefill_reqs = (True,)
-        model.prepare_attn(batch, mode.NONE)
-        self.assertEqual(meta.seq_lens, (890,))
+        batch.num_computed_prefill_tokens_np = [884]
+        with _no_host_reads():
+            model.prepare_attn(batch, mode.NONE)
+        self.assertEqual(meta.seq_lens_cpu, (890,))
         self.assertEqual(meta.flashmla_seed_reqs, (True,))
         self.assertEqual(model._pool_refresh.tolist(), [0, 0, 0])
+        meta.prefill_reqs = (False,)
+        for req, slot, cold in (("request", 2, False), ("other", 2, True), ("other", 2, False), ("other", 0, True)):
+            batch.req_ids, batch.idx_mapping_np = [req], [slot]
+            batch.idx_mapping.fill_(slot)
+            model.prepare_attn(batch, mode.NONE)
+            self.assertEqual(meta.flashmla_seed_reqs, (cold,))
+        model.remove_request("other")
+        model.prepare_attn(batch, mode.NONE)
+        self.assertEqual(meta.flashmla_seed_reqs, (True,))
+        model.prepare_attn(batch, mode.FULL)
+        self.assertEqual(meta.flashmla_seed_flags.tolist(), [True])
+        model.prepare_attn(batch, mode.NONE)
+        self.assertEqual(meta.flashmla_seed_reqs, (True,))
+
+        model._reuse_decode = True
+        batch.num_reqs = 2
+        batch.req_ids = ["a", "b"]
+        batch.idx_mapping_np = [0, 1]
+        batch.idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
+        batch.num_computed_prefill_tokens_np = [10, 20]
+        batch.seq_lens = torch.tensor([81, 127], dtype=torch.int32)
+        for widths, drafts, expected in (
+            ((1, 1), 0, True),
+            ((6, 6), 10, True),
+            ((1, 6), 5, False),
+            ((7, 7), 12, False),
+            ((4, 4), 6, False),
+        ):
+            with self.subTest(widths=widths):
+                meta = self.metadata([86, 132], widths[0], [0, 1])
+                meta.query_start_loc_cpu = (0, widths[0], sum(widths))
+                meta.uniform_eager = False
+                meta.seq_lens = batch.seq_lens
+                batch.num_scheduled_tokens = np.array(widths)
+                batch.num_tokens = sum(widths)
+                batch.query_start_loc = meta.query_start_loc = torch.tensor(meta.query_start_loc_cpu)
+                batch.num_draft_tokens = drafts
+                batch.num_draft_tokens_per_req = (
+                    np.array([5, 5]) if widths == (4, 4) else batch.num_scheduled_tokens - 1
+                )
+                with _no_host_reads():
+                    model.prepare_attn(batch, mode.NONE)
+                self.assertEqual(meta.uniform_eager, expected)
+                if expected:
+                    self.assertIs(meta.seq_lens, batch.seq_lens)
+                    self.assertFalse(model._graph_decode)
+                    if widths == (1, 1):
+                        self.assertEqual(meta.flashmla_seed_flags.tolist(), [1, 1])
+                    else:
+                        self.assertIsNone(meta.flashmla_seed_flags)
+                        batch.idx_mapping_np[1] = 2
+                        batch.idx_mapping[1] = 2
+                        with _no_host_reads():
+                            model.prepare_attn(batch, mode.FULL)
+                        self.assertEqual(meta.flashmla_seed_flags.tolist(), [0, 1])
+                else:
+                    self.assertEqual(meta.eager_prompt_tokens_cpu, (10, 20))
+
+    def test_eager_without_flashmla_slots_uses_corrected_device_end(self):
+        observed = []
+        scope = {
+            "torch": torch,
+            "window_candidates": lambda positions, _: observed.append(positions) or positions[:, None],
+            "_can_gather_decode_rows": lambda *_: False,
+            "mla_context": lambda q, *_: q,
+            "_head_bmm": lambda x, _: x,
+        }
+        attend = _top_level_function(
+            "vllm_ascend/models/hy_v4_flash/attention_backend.py", "_attend_decode_request", scope
+        )
+        meta = self.metadata([120], 3, [0])
+        meta.seq_lens.fill_(115)
+        layer = SimpleNamespace(
+            indexer=None,
+            window=512,
+            max_model_len=4096,
+            topk_snapshot=None,
+            _gather_attention_rows=Mock(),
+            learnable_sink_param=None,
+            scale=1.0,
+        )
+        q = torch.ones(3, 2)
+        with _no_host_reads():
+            attend(layer, meta, 0, 120, None, 64, q, None, q.clone(), None, None, 1)
+        torch.testing.assert_close(observed[0], torch.tensor([112, 113, 114]))
+
+    def test_eager_decode_uses_device_ends_after_rejection_and_redistribution(self):
+        ops = "vllm_ascend/ops/triton/hy_v4_flash/attention_ops.py"
+        backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"
+        scope = {
+            "torch": torch,
+            "PackedC8KV": type("PackedC8KV", (), {}),
+            "_can_gather_decode_rows": lambda *_: False,
+            "_head_bmm": lambda x, _: x,
+        }
+        for name in ("mla_context", "window_candidates"):
+            _top_level_function(ops, name, scope)
+        attend = _top_level_function(backend, "_attend_decode_request", scope)
+        torch.manual_seed(51)
+        cache = torch.randn(3, 32, 576).bfloat16()
+        query = torch.randn(16, 2, 576).bfloat16()
+        layer = SimpleNamespace(
+            max_model_len=64,
+            window=4,
+            indexer=None,
+            scale=0.125,
+            learnable_sink_param=torch.zeros(2),
+            _gather_attention_rows=lambda kv, table, page, ids, **kw: kv.index_select(0, table.long())[
+                0, ids.clamp_min(0)
+            ],
+        )
+        # An interleaved prompt, then a partial budget for which the CPU
+        # predicts Q4/Q3/Q3 while the accelerator actually admits Q1/Q3/Q6.
+        for cpu, actual, prefill, adaptive in (
+            ((0, 6, 9, 10), (0, 6, 9, 10), (False, True, False), False),
+            ((0, 4, 7, 10), (0, 1, 4, 10), (False, False, False), True),
+            ((0, 7, 9, 10), (0, 7, 9, 10), (False, False, False), False),
+        ):
+            with self.subTest(cpu=cpu):
+                meta = self.metadata([28, 23, 21], 6, [2, 0, 1])
+                meta.query_start_loc_cpu, meta.prefill_reqs, meta.uniform_eager = cpu, prefill, False
+                meta.block_table = torch.tensor([[2], [0], [1]], dtype=torch.int32)
+                batch = SimpleNamespace(
+                    num_reqs=3,
+                    num_tokens=10,
+                    idx_mapping_np=[2, 0, 1],
+                    idx_mapping=torch.tensor([2, 0, 1]),
+                    req_ids=["a", "b", "c"],
+                    seq_lens=torch.tensor([23, 18, 16, 0], dtype=torch.int32),
+                    num_computed_prefill_tokens_np=[0, 15, 0],
+                    query_start_loc=torch.tensor(actual),
+                    num_scheduled_tokens=np.array([6, 6, 6]),
+                    num_draft_tokens_per_req=np.array([5, 5, 5]) if adaptive else None,
+                    num_draft_tokens=7,
+                )
+                layer.topk_snapshot = torch.full((16, 8), -1, dtype=torch.int32)
+                out = torch.full((16, 1024), -2.0, dtype=query.dtype)
+                # FlashMetadataBuilder already supplies both NPU views.
+                meta.seq_lens = batch.seq_lens
+                meta.query_start_loc = batch.query_start_loc
+                # Only the common metadata view should drive device-side row selection.
+                del batch.query_start_loc
+                with _no_host_reads():
+                    self.api.prepare_request_slots(
+                        {"a": meta, "b": meta}, batch, torch.empty(3, dtype=torch.int32), eager=True
+                    )
+                    for i, bound in enumerate(meta.seq_lens_cpu):
+                        if not prefill[i]:
+                            attend(layer, meta, i, bound, cache, 64, query, None, out, None, None, 1)
+                self.assertFalse(meta.uniform_eager)
+                self.assertIs(meta.seq_lens, batch.seq_lens)
+                expected = torch.full_like(out, -2.0)
+                snapshot = torch.full_like(layer.topk_snapshot, -1)
+                for i, (lo, hi) in enumerate(zip(actual, actual[1:])):
+                    if prefill[i]:
+                        self.assertEqual(meta.seq_lens_cpu[i], 18)
+                        continue
+                    end = batch.seq_lens[i].item()
+                    ids = torch.arange(end - hi + lo, end)[:, None] + torch.arange(-3, 1)
+                    snapshot[lo:hi, :4] = ids
+                    context = scope["mla_context"](
+                        query[lo:hi], ids, cache[meta.block_table[i, 0], ids], layer.learnable_sink_param, layer.scale
+                    )
+                    expected[lo:hi] = context.flatten(1)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                torch.testing.assert_close(layer.topk_snapshot, snapshot)
+
+    def test_q1_compact_result_follows_device_length_at_2048(self):
+        backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"
+        q = torch.zeros(1, 32, 576, dtype=torch.bfloat16)
+        out = torch.empty(1, 32, 512, dtype=q.dtype)
+        compact = Mock(return_value=torch.full_like(out, 2))
+        dense = Mock(return_value=torch.full_like(out, 1))
+        scope = {
+            "torch": torch,
+            "_can_gather_decode_rows": lambda *_: False,
+            "_compact_c8_context": compact,
+            "mla_context": dense,
+            "_head_bmm": lambda x, _: x,
+        }
+        for name in ("_attend_decode_request", "_can_use_single_query_compact_c8", "_dense_decode_candidates"):
+            _top_level_function(backend, name, scope)
+        layer = SimpleNamespace(
+            use_pd_decode=True,
+            native_decode_attention=True,
+            use_fp8_cache=True,
+            max_model_len=4096,
+            indexer=SimpleNamespace(ratio=4, budget=511),
+            incremental_index_pool=False,
+            decode_index_scales=None,
+            learnable_sink_param=torch.zeros(32),
+            scale=1,
+            _gather_attention_rows=Mock(),
+            topk_snapshot=torch.empty(1, 2048, dtype=torch.long),
+        )
+        meta = self.metadata([2048], 1, [0])
+        meta.precise_decode_reqs = (True,)
+        for bound, end, prefix in ((2047, 2047, 100), (2048, 2043, 100), (2048, 2048, 100), (2048, 2048, 2047)):
+            with self.subTest(bound=bound, end=end, prefix=prefix):
+                meta.eager_prompt_tokens_cpu = (prefix,)
+                meta.seq_lens.fill_(end)
+                layer.topk_snapshot.fill_(-1)
+                with _no_host_reads():
+                    scope["_attend_decode_request"](layer, meta, 0, bound, None, 64, q, None, out, None, None, 1)
+                self.assertTrue(torch.all(out == (2 if end >= 2048 else 1)))
+                self.assertEqual(layer.topk_snapshot.max().item(), end - 1)
+        self.assertEqual(dense.call_count, 3)
+        self.assertEqual(compact.call_count, 3)
+
+    def test_device_lengths_bound_both_indexpool_reads_and_writes(self):
+        backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"
+        scope = {"torch": torch, "INDEX_DIM": 128}
+        for name in ("_update_decode_pool", "_write_decode_pool", "_read_decode_pool"):
+            _top_level_function(backend, name, scope)
+        cache = torch.empty(1)
+        table = torch.tensor([0])
+        copy = Mock()
+        layer = SimpleNamespace(
+            decode_index_pages=None,
+            decode_index_scales=None,
+            incremental_index_pool=True,
+            indexer=SimpleNamespace(ratio=4, encode_keys=Mock(return_value=torch.ones(2, 128))),
+            _read_index_rows=Mock(return_value=(torch.empty(8, 128), torch.arange(8))),
+            ops=SimpleNamespace(copy_pool_keys=copy),
+        )
+        # The scheduled upper bound would allow four groups. Only two are valid.
+        end = torch.tensor([11])
+        with _no_host_reads():
+            scope["_update_decode_pool"](layer, cache, table, 64, end, 6, 1, history_len=end - 6)
+            pool = scope["_read_decode_pool"](layer, cache, table, 64, 16, 1, full_graph=False, device_end=end)
+        self.assertEqual(pool.shape, (4, 128))
+        write, read = copy.call_args_list
+        self.assertEqual(write.args[3].item(), 1)
+        self.assertTrue(write.kwargs["write"])
+        self.assertFalse(read.kwargs["write"])
+        self.assertEqual([c.kwargs["end_group"].item() for c in (write, read)], [2, 2])
+        self.assertEqual(layer._read_index_rows.call_args.args[3].tolist(), [4, 5, 6, 7, 0, 0, 0, 0])
+
+    def test_cold_eager_c8_uses_only_completed_history_and_live_queries(self):
+        backend = "vllm_ascend/models/hy_v4_flash/attention_backend.py"
+        seed, copy, select = Mock(), Mock(), Mock()
+        _module(self.patch, "vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache", seed_history=seed)
+        _module(self.patch, "vllm_ascend.ops.triton.hy_v4_flash.select_indexpool", select_pages=select)
+        scope = {
+            "torch": torch,
+            "logger": Mock(),
+            "PAGED_C8_MAX_QUERIES": 7,
+            "_can_gather_decode_rows": lambda *_: False,
+            "mla_context": lambda q, *_: q,
+            "_head_bmm": lambda x, _: x,
+        }
+        for name in ("_attend_decode_request", "_update_decode_pool", "_write_decode_pool"):
+            _top_level_function(backend, name, scope)
+        pages, scales = torch.empty(1, 16, 1, 128), torch.ones(1, 16, 1)
+        layer = SimpleNamespace(
+            indexer=SimpleNamespace(ratio=4, budget=1, encode_keys=Mock(return_value=torch.ones(2, 128))),
+            incremental_index_pool=True,
+            decode_index_pages=pages,
+            decode_index_scales=scales,
+            max_model_len=64,
+            topk_snapshot=torch.full((6, 8), -1),
+            ops=SimpleNamespace(copy_pool_keys=copy),
+            _read_index_rows=Mock(return_value=(torch.empty(8, 128), torch.arange(8))),
+            _gather_attention_rows=Mock(),
+            learnable_sink_param=None,
+            scale=1,
+        )
+        meta = self.metadata([17], 6, [0])
+        meta.eager_prompt_tokens_cpu = (6,)
+        meta.seq_lens = torch.tensor([12])
+        meta.slot_mapping[-1] = -1
+        q = torch.randn(6, 8)
+        select.return_value = torch.arange(48).view(1, 6, 8)
+        for cold in (True, False):
+            meta.flashmla_seed_reqs = (cold,)
+            with _no_host_reads():
+                scope["_attend_decode_request"](layer, meta, 0, 17, torch.empty(1), 64, q, None, q.clone(), q, q, 1)
+        seed.assert_called_once()
+        self.assertEqual(seed.call_args.args[3].tolist(), [6])
+        self.assertIs(seed.call_args.kwargs["scales"], scales)
+        self.assertEqual(copy.call_args.args[3].tolist(), [1])
+        self.assertEqual(copy.call_args.kwargs["end_group"].tolist(), [2])
+        self.assertIs(copy.call_args.kwargs["c8_pages"][1], scales)
+        self.assertEqual(select.call_args.args[4].tolist(), [[6, 7, 8, 9, 10, -1]])
+        self.assertIs(select.call_args.kwargs["scales"], scales)
+        torch.testing.assert_close(layer.topk_snapshot, select.return_value[0])
 
     def test_model_adapter_validates_sink_and_reuses_public_default_contract(self):
         layer = self.layer(torch.zeros(12, 1, 64, 1000, dtype=torch.uint8))
@@ -473,7 +787,7 @@ class TestHY4FlashMLA(unittest.TestCase):
             "logger": Mock(),
         }
         forward = _top_level_function(
-            "vllm_ascend/models/hy_v4_flash/attention_backend.py", "_forward_decode_graph", scope
+            "vllm_ascend/models/hy_v4_flash/attention_backend.py", "_forward_decode_batched", scope
         )
         weights = torch.ones(64, 512, 1, dtype=torch.bfloat16)
         output = torch.full((12, 64), float("nan"), dtype=torch.bfloat16)
