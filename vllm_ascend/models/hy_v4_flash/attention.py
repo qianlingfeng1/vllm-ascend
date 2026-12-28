@@ -1602,6 +1602,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         segments = []
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         for request, seq_len in enumerate(meta.seq_lens):
+            if getattr(meta, "eager_prompt_tokens_cpu", None) is not None and not meta.prefill_reqs[request]:
+                # The decode reader updates completed groups from device lengths.
+                continue
             start, stop = meta.query_start_loc[request : request + 2]
             if start == stop:
                 continue
