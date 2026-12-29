@@ -10,13 +10,14 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
+import torch_npu
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.flashmla import FLASHMLA_BLOCK_SIZE, FLASHMLA_QK_DIM, FlashMLAConfig, FlashMLAImpl
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import copy_c8_rows_to_bf16, gather_compact_c8_packed_rows
-from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows, head_bmm
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 
 
@@ -57,6 +58,12 @@ def initialize_cache(layer, max_num_reqs, device):
         (1 + max_num_reqs * ring_pages, page, 1, FLASHMLA_QK_DIM), dtype=torch.bfloat16, device=device
     )
     layer.flashmla_ring_pages = ring_pages
+    # Shared by all compatible layers on the same device. Construct it while
+    # profiling model memory and keep it alive across graph replays/reloads.
+    if getattr(layer, "decode_data_fusions", False) and getattr(layer, "fuse_c8_write", False):
+        from vllm_ascend.ops.triton.hy_v4_flash.window_qkv import make_scale_table
+
+        layer.flashmla_scales = make_scale_table(layer.flashmla_cache.device)
     adapter = FlashMLAImpl.load(
         FlashMLAConfig(layer.local_heads, layer.scale, mask_mode=4, sliding_window=layer.window)
     )
@@ -114,6 +121,20 @@ def window_plan(layer, meta, num_tokens, device):
     )
     shared = get_forward_context().additional_kwargs.setdefault("hy4_flashmla_window", {})
     plan = shared.get(key)
+    if (
+        plan is None
+        and num_tokens == batch * 6
+        and (layer.window, page, ring_pages) == (512, 128, 6)
+        and device == meta.decode_seq_lens.device
+        and torch.npu.is_current_stream_capturing()
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.window_decode import build_window_plan
+
+        values = build_window_plan(
+            meta.decode_seq_lens, requests, meta.slot_mapping, getattr(meta, "flashmla_seed_flags", None)
+        )
+        if values is not None:
+            plan = shared[key] = WindowPlan(*values)
     if plan is None:
         live = (meta.slot_mapping[:num_tokens].view(batch, queries) >= 0) & (requests[:, None] >= 0)
         lengths = meta.decode_seq_lens.to(torch.int64)
@@ -146,14 +167,85 @@ def window_plan(layer, meta, num_tokens, device):
     return plan
 
 
-def write_cache(layer, meta, payload, rope, scales):
-    """Preserve the original C8 quantizer's values before BF16 attention."""
+def try_decode_window(layer, meta, positions, query, key, latent):
+    """Use the original absorbed query and return projected rows plus their validity slots.
+
+    A miss must occur before either cache or the query has been modified.
+    The caller waits for the connector and applies the row mask at the gate.
+    """
+    from vllm_ascend.ops.triton.hy_v4_flash.window_qkv import prepare_window_qkv_
+
+    n = query.shape[0]
+    ring = layer.flashmla_cache
+    cache = layer.kv_cache
+    batch = meta.decode_seq_lens.shape[0]
+    # Do not let an admitted or resumed request read a row overwritten by
+    # its first decode. Ring and physical page sizes are independent.
+    if (
+        not batch
+        or n % batch
+        or n != meta.query_start_loc[-1]
+        or meta.flashmla_request_slots is None
+        or ring is None
+        or layer.flashmla_ring_pages * ring.shape[1] < layer.window + n // batch
+    ):
+        return None
+    plan = window_plan(layer, meta, n, query.device)
+    if plan.seed_positions is None and getattr(meta, "flashmla_seed_reqs", ()):
+        return None
+    if not prepare_window_qkv_(
+        layer.rotary_emb,
+        positions,
+        query[:, :, 512:],
+        key,
+        latent,
+        layer.flashmla_scales,
+        ring.view(-1, FLASHMLA_QK_DIM),
+        plan.write_slots,
+        meta.slot_mapping[:n],
+        cache.view(-1, layer.cache_width),
+        table=meta.block_table if plan.seed_positions is not None else None,
+        history=plan.seed_positions,
+        destinations=plan.seed_slots,
+        page=cache.shape[2],
+    ):
+        return None
+
+    context = attend_window(layer, meta, query, plan=plan)
+    wv = layer._decode_value_projection
+    value = project_window(context, wv)
+    return value.reshape(n, -1).contiguous(), plan.write_slots
+
+
+def project_window(context: torch.Tensor, wv: torch.Tensor) -> torch.Tensor:
+    """Preserve the adapter's native head-major allocation when available."""
+    # FlashMLA can return a token view of contiguous head-major storage.
+    if (
+        context.shape == (context.shape[0], 64, 512)
+        and context.transpose(0, 1).is_contiguous()
+        and wv.shape == (64, 512, 256)
+        and context.dtype == wv.dtype == torch.bfloat16
+        and hasattr(torch_npu, "npu_transpose_batchmatmul")
+    ):
+        return torch_npu.npu_transpose_batchmatmul(context.transpose(0, 1), wv, perm_x1=(0, 1, 2), perm_y=(1, 0, 2))
+    return head_bmm(context, wv)
+
+
+def write_cache(layer, meta, payload, rope, scales, *, packed=None, physical=None) -> bool:
+    """Write the BF16 ring and return True if the packed C8 cache is also complete."""
     plan = window_plan(layer, meta, payload.shape[0], payload.device)
     seed_decode_cache(layer, meta, plan)
     slots = plan.write_slots
+    if packed is not None and physical is not None:
+        from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_window_caches
+
+        ring = layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM)
+        if write_window_caches(payload, scales, rope, slots, ring, physical, packed):
+            return True
     latent = payload.reshape(-1, scales.shape[-1], 128).float() * scales.reshape(-1, scales.shape[-1], 1)
     rows = torch.cat((latent.flatten(1).bfloat16(), rope.reshape(-1, 64)), dim=-1)
     write_packed_cache_rows(layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM), slots, rows, None, None)
+    return False
 
 
 def write_packed(layer, meta, packed):
