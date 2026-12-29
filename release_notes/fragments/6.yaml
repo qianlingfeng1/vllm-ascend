@@ -1,0 +1,6 @@
+pr: 6
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash sliding-window decode on Ascend 950 now combines cache updates
+      and reuses query and gate inputs to reduce memory traffic during graph replay.

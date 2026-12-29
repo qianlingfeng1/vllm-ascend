@@ -97,4 +97,34 @@ def project(layer, hidden):
         norm_eps=state["eps"],
     )
     kv = state["cache"].reshape(-1, 576)[:n]
-    return q[:, :, :512], q[:, :, 512:], kv[:, :512], kv[:, 512:]
+    # Keep the full query for in-place SWA rotation. The parallel gate can
+    # consume exactly the same MXFP8 activation and unmodified scales.
+    return q, kv, x, scale
+
+
+def can_share_gate_input(gate, hidden: torch.Tensor) -> bool:
+    """Match the prolog quantizer and the unsharded, bias-free gate."""
+    scheme = getattr(gate.quant_method, "quant_method", None)
+    if isinstance(scheme, AscendFp8BlockLinearMethod) and scheme.use_mxfp8:
+        scheme = scheme.mxfp8_method
+    return (
+        hidden.device.type == "npu"
+        and hidden.dtype == torch.bfloat16
+        and hidden.ndim == 2
+        and hidden.shape[1] == 3072
+        and hidden.shape[0] in (24, 48, 96)
+        and hidden.is_contiguous()
+        and isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
+        and scheme.group_size == MXFP8_GROUP_SIZE
+        and scheme.dynamic_mx_quant_scale_alg == 0
+        and not any(getattr(gate, "mxfp8_tp_padding", (0, 0)))
+        and gate.bias is None
+        and getattr(gate, "custom_op", None) is None
+        and not gate.gather_output
+        and not gate._forward_hooks
+        and not gate._forward_pre_hooks
+        and gate.weight.device == hidden.device
+        and gate.weight.dtype == torch.float8_e4m3fn
+        and gate.weight.shape == (3072, 16384)
+        and gate.weight_scale.dtype == torch.uint8
+    )

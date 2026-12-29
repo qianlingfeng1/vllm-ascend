@@ -1186,7 +1186,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and value.shape[-1] % 64 == 0
         )
 
-    def _project_output_gate(self, hidden_states: torch.Tensor, fuse_gate: bool) -> torch.Tensor:
+    def _project_output_gate(self, hidden_states: torch.Tensor | _PreparedLinearInput, fuse_gate: bool) -> torch.Tensor:
         logits = self.linear_gate(hidden_states)[0]
         return logits if fuse_gate else logits.sigmoid()
 
@@ -1247,10 +1247,25 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 return q.reshape_as(q_pe), k.reshape_as(k_pe)
         return rope(positions, q_pe, k_pe)
 
+    def _rotate_for_paged(self, positions, q_pe, k_pe, decode_fusions):
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
+
+        rotary_inputs = (
+            pack_decode_rotary_inputs(q_pe, k_pe)
+            if decode_fusions and torch.npu.is_current_stream_capturing()
+            else None
+        )
+        if rotary_inputs is None:
+            rotary_inputs = q_pe.reshape(q_pe.shape[0], -1).contiguous(), k_pe.contiguous()
+        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
+        q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
+        return q_pe, k_pe
+
     def forward(self, positions, hidden_states):
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
         graph_decode = meta is not None and meta.decode_seq_lens is not None
+        decode_fusions = getattr(self, "decode_data_fusions", False) and graph_decode
         full_prefill = (
             self.use_cann_prefill
             and meta is not None
@@ -1259,15 +1274,41 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and meta.query_start_loc[0] == 0
         )
         quant_prolog = getattr(self, "_hy4_quant_prolog", None)
-        if (
+        use_quant_prolog = (
             quant_prolog is not None
             and graph_decode
             and hidden_states.dtype == torch.bfloat16
             and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
-        ):
-            from .quant_mla_prolog import project
+        )
+        shared_gate = None
+        window_query = None
+        if use_quant_prolog:
+            from .quant_mla_prolog import can_share_gate_input, project
 
-            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
+            absorbed, kv, activation, scales = project(self, hidden_states)
+            q_nope, q_pe = absorbed[:, :, :512], absorbed[:, :, 512:]
+            kv_c, k_pe = kv[:, :512], kv[:, 512:]
+            if (
+                decode_fusions
+                and self.use_flashmla_window
+                and self.flashmla_cache is not None
+                and getattr(self, "flashmla_scales", None) is not None
+                and meta.flashmla_request_slots is not None
+                and meta.block_table.dtype == torch.int32
+                and self.topk_snapshot is None
+                and self.indexer is None
+                and meta.query_start_loc[-1] == hidden_states.shape[0] == 6 * meta.decode_seq_lens.shape[0]
+                and absorbed.shape == (hidden_states.shape[0], 64, 576)
+                and torch.npu.is_current_stream_capturing()
+            ):
+                window_query = absorbed
+                if (
+                    self.overlap_attn_output_gate
+                    and not self.sequence_parallel_output
+                    and get_tensor_model_parallel_world_size() == 1
+                    and can_share_gate_input(self.linear_gate, hidden_states)
+                ):
+                    shared_gate = PreparedLinearInput(activation, scales, hidden_states.dtype)
             q_c = None
             logger.info_once("HY4 quant prolog active")
             q = q_nope
@@ -1300,19 +1341,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
                 q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
             kv_c = self.kv_a_layernorm(kv_c)
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
-
-        rotary_inputs = (
-            pack_decode_rotary_inputs(q_pe, k_pe)
-            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
-            else None
-        )
-        if rotary_inputs is None:
-            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
-        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
-        q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
+        # The fused path needs the physical KV pages. Delay rotation until
+        # after the connector wait, leaving the output gate free to run now.
+        if window_query is None:
+            q_pe, k_pe = self._rotate_for_paged(positions, q_pe, k_pe, decode_fusions)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        out = (
+            hidden_states.new_empty(out_shape)
+            if full_prefill or window_query is not None
+            else hidden_states.new_zeros(out_shape)
+        )
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (
@@ -1329,11 +1367,25 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             )
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
-                hidden_states.record_stream(gate_stream)
-                gate = self._project_output_gate(hidden_states, fuse_gate)
+                if shared_gate is not None:
+                    shared_gate.quantized.record_stream(gate_stream)
+                    shared_gate.scale.record_stream(gate_stream)
+                    gate = self._project_output_gate(shared_gate, fuse_gate)
+                else:
+                    hidden_states.record_stream(gate_stream)
+                    gate = self._project_output_gate(hidden_states, fuse_gate)
 
-        out = self._forward_paged(
-            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+        out, slots = self._forward_paged(
+            hidden_states,
+            q_c,
+            q_nope,
+            q_pe,
+            kv_c,
+            k_pe,
+            positions,
+            out,
+            reuse_prefill_output=full_prefill,
+            window_query=window_query,
         )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
@@ -1341,11 +1393,29 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         else:
             gate = self._project_output_gate(hidden_states, fuse_gate)
 
-        if fuse_gate:
-            native_decode = self.native_decode_attention and is_decode_batch(meta)
-            gated = self._gate_quantized_input(out, gate, native_decode=native_decode)
+        native_decode = fuse_gate and self.native_decode_attention and is_decode_batch(meta)
+        if (
+            slots is not None
+            and out.shape == gate.shape
+            and out.shape[1] == 16384
+            and out.dtype == gate.dtype == torch.bfloat16
+            and gate.is_contiguous()
+            and (not fuse_gate or (native_decode and self.ops is triton_ops.PrefillAttentionOps))
+        ):
+            from vllm_ascend.ops.triton.hy_v4_flash.window_decode import masked_gate
+
+            if fuse_gate:
+                gate = torch_npu.npu_format_cast(gate, ACL_FORMAT_ND).contiguous().sigmoid()
+            gated = masked_gate(out, gate, slots)
+            if fuse_gate:
+                quantized, scale = torch_npu.npu_dynamic_mx_quant(
+                    gated, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                gated = PreparedLinearInput(quantized, scale.view(torch.uint8), out.dtype)
         else:
-            gated = out * gate
+            if slots is not None:
+                out.masked_fill_(slots[:, None] < 0, 0)
+            gated = self._gate_quantized_input(out, gate, native_decode=native_decode) if fuse_gate else out * gate
         output = self.o_proj(gated)[0]
         if self.sequence_parallel_output:
             output = sp_reduce_scatter(output)
@@ -1380,11 +1450,22 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         out,
         *,
         reuse_prefill_output=False,
+        window_query=None,
     ):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
-            return out
+            return (out.zero_() if window_query is not None else out), None
         wait_for_kv_layer_from_connector(self.layer_name)
+        if window_query is not None:
+            from .flashmla import try_decode_window
+
+            result = try_decode_window(self, metadata[self.layer_name], positions, window_query, k_pe, kv_c)
+            if result is not None:
+                maybe_save_kv_layer_to_connector(self.layer_name, [self.kv_cache])
+                return result
+            # Restore the original initialized output and rotary inputs on a miss.
+            out.zero_()
+            q_pe, k_pe = self._rotate_for_paged(positions, q_pe, k_pe, decode_fusions=True)
         output = FlashAttentionImpl.forward_paged(
             self,
             metadata[self.layer_name],
@@ -1400,7 +1481,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         )
         # The single packed tensor includes IndexPool and position state.
         maybe_save_kv_layer_to_connector(self.layer_name, [self.kv_cache])
-        return output
+        return output, None
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph):
         slots = meta.slot_mapping[:num_tokens]
@@ -1445,7 +1526,17 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             ):
                 from .flashmla import write_cache
 
-                write_cache(self, meta, payload, k_pe[:num_tokens], scales)
+                combined = keys is None and self.use_pd_decode and torch.npu.is_current_stream_capturing()
+                if write_cache(
+                    self,
+                    meta,
+                    payload,
+                    k_pe[:num_tokens],
+                    scales,
+                    packed=cache if combined else None,
+                    physical=slots,
+                ):
+                    return None
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,
