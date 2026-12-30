@@ -1129,7 +1129,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         if (
             isinstance(scheme, AscendFp8BlockLinearMethod)
             and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == quant_mla_prolog.MXFP8_GROUP_SIZE
+            and scheme.mxfp8_method.group_size == 32
             and not any(getattr(self.q_b_proj, "mxfp8_tp_padding", (0, 0)))
             and q_a.device.type == "npu"
             and q_a.dtype == norm.weight.dtype == torch.bfloat16
@@ -1174,7 +1174,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return (
             isinstance(scheme, AscendFp8BlockLinearMethod)
             and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == quant_mla_prolog.MXFP8_GROUP_SIZE
+            and scheme.mxfp8_method.group_size == 32
             and scheme.mxfp8_method.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
             and not any(getattr(self.o_proj, "mxfp8_tp_padding", (0, 0)))
             and self.o_proj.input_is_parallel
@@ -1792,7 +1792,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             pertoken_scale=scale,
             pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
             output_dtype=hidden_states.dtype,
-            group_sizes=[1, 1, quant_mla_prolog.MXFP8_GROUP_SIZE],
+            group_sizes=[1, 1, 32],
         )
         q_a, kv = combined.split(sizes, dim=1)
         return q_a.contiguous(), kv.contiguous()
