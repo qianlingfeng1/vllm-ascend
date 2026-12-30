@@ -9,9 +9,9 @@ import torch
 from torch import nn
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear, RowParallelLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, UnquantizedEmbeddingMethod
 from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlyQueryModel
 from vllm.models.hy_v4.nvidia.dfly import HYV4DFlyFusion
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
@@ -92,6 +92,7 @@ class LocalHeadInputs(NamedTuple):
     hidden: torch.Tensor
     latent: torch.Tensor
     scale: torch.Tensor
+    base_logits: torch.Tensor | None = None
 
 
 class Fuse012DFlyDraft(FlashDFlyDraft):
@@ -115,12 +116,26 @@ class Fuse012DFlyDraft(FlashDFlyDraft):
         self.mtp_fusion.pack_gates()
         return loaded
 
+    def project_base_logits(self, head: ParallelLMHead, hidden: torch.Tensor) -> torch.Tensor | None:
+        """Project independent draft states in step-major order for contiguous sampling inputs."""
+        batch, width, _ = hidden.shape
+        if (
+            width == 1
+            or hidden.dtype != torch.bfloat16
+            or self.logits_processor.head_dtype is not None
+            or not isinstance(head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+        ):
+            return None
+        states = hidden.transpose(0, 1).contiguous().flatten(0, 1)
+        return self.logits_processor(head, states, skip_gather=False).unflatten(0, (width, batch))
+
     def compute_logits(self, hidden_states: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
         head = self._get_lm_head()
         correction = cast(DFlyLogitCorrection, self.logit_correction).out_proj
         shared = False
+        logits = None
         if isinstance(hidden_states, LocalHeadInputs):
-            hidden, latent, scale = hidden_states
+            hidden, latent, scale, logits = hidden_states
         else:
             shared = (
                 getattr(head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED
@@ -141,7 +156,8 @@ class Fuse012DFlyDraft(FlashDFlyDraft):
             latent = latent.contiguous()
 
         # Keep both projections and their rounding independent.
-        logits = self.logits_processor(head, hidden.contiguous(), skip_gather=shared)
+        if logits is None:
+            logits = self.logits_processor(head, hidden.contiguous(), skip_gather=shared)
         delta = self.logits_processor(correction, latent, skip_gather=shared)
         corrected = torch.addcmul(logits.float(), delta.float(), scale.float())
         if shared:
@@ -189,6 +205,8 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
             and correction.tp_size == 1
             and not lmhead_tp_enable()
         )
+        # Only the correction depends on previously sampled tokens.
+        base_logits = draft.project_base_logits(head, hidden) if local else None
         previous = input_ids.view(batch, self.query_width)[:, 0].long()
         for step in range(self.query_width):
             state = hidden[:, step]
@@ -196,7 +214,7 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
             scale = draft.logit_correction.slot_scale[step].to(state.dtype).expand(batch, 1)
             # Keep packed rows for the TP sampler's synchronized padding.
             features = (
-                LocalHeadInputs(state, latent, scale)
+                LocalHeadInputs(state, latent, scale, base_logits[step] if base_logits is not None else None)
                 if local and latent.dtype == state.dtype
                 else torch.cat((state, latent, scale), dim=-1)
             )
