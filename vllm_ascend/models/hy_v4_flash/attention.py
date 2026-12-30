@@ -79,10 +79,10 @@ from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
-from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
 
+from . import quant_mla_prolog
 from .attention_backend import FlashAttentionBackend, FlashAttentionImpl, get_flash_attention_metadata
 from .attention_backend import FlashAttentionMetadata as FlashAttentionMetadata
 from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
@@ -1012,11 +1012,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             is_neox_style=False,
         )
         self._mrope_channel_bits = None
-        if (
-            (self.use_eager_prefill_rotary or (self.use_pd_decode and self.is_window_layer))
-            and HAS_TRITON
-            and getattr(self.rotary_emb, "mrope_interleaved", False)
-        ):
+        if HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
             from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import mrope_channel_bits
 
             self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
@@ -1133,7 +1129,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         if (
             isinstance(scheme, AscendFp8BlockLinearMethod)
             and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == 32
+            and scheme.mxfp8_method.group_size == quant_mla_prolog.MXFP8_GROUP_SIZE
             and not any(getattr(self.q_b_proj, "mxfp8_tp_padding", (0, 0)))
             and q_a.device.type == "npu"
             and q_a.dtype == norm.weight.dtype == torch.bfloat16
@@ -1178,7 +1174,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return (
             isinstance(scheme, AscendFp8BlockLinearMethod)
             and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == 32
+            and scheme.mxfp8_method.group_size == quant_mla_prolog.MXFP8_GROUP_SIZE
             and scheme.mxfp8_method.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
             and not any(getattr(self.o_proj, "mxfp8_tp_padding", (0, 0)))
             and self.o_proj.input_is_parallel
@@ -1190,7 +1186,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and value.shape[-1] % 64 == 0
         )
 
-    def _project_output_gate(self, hidden_states: torch.Tensor | _PreparedLinearInput, fuse_gate: bool) -> torch.Tensor:
+    def _project_output_gate(self, hidden_states: torch.Tensor | PreparedLinearInput, fuse_gate: bool) -> torch.Tensor:
         logits = self.linear_gate(hidden_states)[0]
         return logits if fuse_gate else logits.sigmoid()
 
@@ -1262,24 +1258,21 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
+        gate_input: torch.Tensor | PreparedLinearInput
         if (
             self._hy4_quant_prolog is not None
             and graph_decode
             and hidden_states.dtype == torch.bfloat16
             and 0 < hidden_states.shape[0] <= self._hy4_quant_prolog["slots"].numel()
         ):
-            from .quant_mla_prolog import project
-
-            q, kv, activation, scales = project(self, hidden_states, positions)
+            q, kv, activation, scales = quant_mla_prolog.project(self, hidden_states, positions)
             gate_input = PreparedLinearInput(activation, scales, hidden_states.dtype)
-            gate_tensors = (activation, scales)
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), dim=-1)
             q_pe = None  # The prolog already rotated the full query.
             q_c = None
             logger.info_once("HY4 quant prolog active")
         else:
             gate_input = hidden_states
-            gate_tensors = (hidden_states,)
             q_a = None
             kv = None
             if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
@@ -1338,8 +1331,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             )
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
-                for tensor in gate_tensors:
-                    tensor.record_stream(gate_stream)
+                gate_input.record_stream(gate_stream)
                 gate = self._project_output_gate(gate_input, fuse_gate)
 
         out = self._forward_paged(
@@ -1738,17 +1730,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
 
     def _prepare_prefill_input_projection(self):
         query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
-
-        def mx_scheme(layer):
-            scheme = getattr(layer.quant_method, "quant_method", None)
-            if isinstance(scheme, AscendFp8BlockLinearMethod):
-                return scheme.mxfp8_method if scheme.use_mxfp8 else None
-            return scheme
-
-        schemes = mx_scheme(query), mx_scheme(kv)
+        schemes = quant_mla_prolog.mx_scheme(query), quant_mla_prolog.mx_scheme(kv)
         if not all(
-            isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
-            and scheme.group_size == 32
+            scheme is not None
             and layer.bias is None
             and layer.weight.device.type == "npu"
             and layer.weight.ndim == 2
@@ -1808,7 +1792,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             pertoken_scale=scale,
             pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
             output_dtype=hidden_states.dtype,
-            group_sizes=[1, 1, 32],
+            group_sizes=[1, 1, quant_mla_prolog.MXFP8_GROUP_SIZE],
         )
         q_a, kv = combined.split(sizes, dim=1)
         return q_a.contiguous(), kv.contiguous()
@@ -1847,9 +1831,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_950()
             and self._mrope_channel_bits is not None
         ):
-            from .quant_mla_prolog import prepare
-
-            self._hy4_quant_prolog = prepare(self, self._hy4_quant_prolog)
+            self._hy4_quant_prolog = quant_mla_prolog.prepare(self, self._hy4_quant_prolog)
             if self._hy4_quant_prolog is not None:
                 logger.info_once("Quant MLA SWA prepared")
 
@@ -1930,3 +1912,7 @@ class PreparedLinearInput(_PreparedLinearInput):
 
     def is_contiguous(self):
         return False
+
+    def record_stream(self, stream):
+        self.quantized.record_stream(stream)
+        cast(torch.Tensor, self.scale).record_stream(stream)
