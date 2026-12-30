@@ -1012,7 +1012,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             is_neox_style=False,
         )
         self._mrope_channel_bits = None
-        if HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
+        if (
+            (self.use_eager_prefill_rotary or (self.use_pd_decode and self.is_window_layer))
+            and HAS_TRITON
+            and getattr(self.rotary_emb, "mrope_interleaved", False)
+        ):
             from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import mrope_channel_bits
 
             self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
