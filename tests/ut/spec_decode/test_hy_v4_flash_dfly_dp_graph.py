@@ -718,5 +718,45 @@ def test_fuse012_local_inputs_preserve_sampling(monkeypatch, unpacked):
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
     monkeypatch.setattr(upstream_speculator, "greedy_argmax", lambda logits: logits.argmax(dim=-1))
     inputs = LocalHeadInputs(torch.eye(2), torch.eye(2).flip(0), torch.tensor([[2.0], [0.0]]))
-    features = inputs if unpacked else torch.cat(inputs, dim=-1)
+    features = inputs if unpacked else torch.cat((inputs.hidden, inputs.latent, inputs.scale), dim=-1)
     assert spec._sample_step(0, features).tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("batch,width", [(1, 5), (3, 4)])
+def test_fuse012_batches_only_base_logits(batch, width):
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.hy_v4_flash.dfly21 import LocalHeadInputs
+
+    head = SimpleNamespace(quant_method=UnquantizedEmbeddingMethod())
+    correction = object()
+    project = Mock(side_effect=lambda module, x, **kwargs: x.flip(-1) if module is head else x)
+    project.head_dtype = None
+    draft = SimpleNamespace(
+        logits_processor=project,
+        _get_lm_head=lambda: head,
+        logit_correction=SimpleNamespace(out_proj=correction),
+    )
+    hidden = torch.arange(batch * width * 2, dtype=torch.bfloat16).view(batch, width, 2)
+    logits = Fuse012DFlyDraft.project_base_logits(draft, head, hidden)
+    assert project.call_count == 1
+    assert project.call_args.args[0] is head
+    assert project.call_args.args[1].shape == (batch * width, 2)
+    for step in range(width):
+        state = hidden[:, step]
+        latent = torch.full_like(state, step + 1)
+        scale = torch.full_like(state[:, :1], 0.5)
+        assert logits[step].is_contiguous()
+        inputs = LocalHeadInputs(state, latent, scale, logits[step])
+        actual = Fuse012DFlyDraft.compute_logits(draft, inputs)
+        expected = state.flip(-1).float() + (step + 1) * 0.5
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert project.call_args.args[0] is correction
+    assert project.call_count == 1 + width
+    assert Fuse012DFlyDraft.project_base_logits(draft, head, hidden[:, :1]) is None
+    project.head_dtype = torch.float32
+    assert Fuse012DFlyDraft.project_base_logits(draft, head, hidden) is None
+    project.head_dtype = None
+    head.quant_method = object()
+    assert Fuse012DFlyDraft.project_base_logits(draft, head, hidden) is None
+    assert project.call_count == 1 + width
