@@ -1186,7 +1186,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and value.shape[-1] % 64 == 0
         )
 
-    def _project_output_gate(self, hidden_states: torch.Tensor, fuse_gate: bool) -> torch.Tensor:
+    def _project_output_gate(self, hidden_states: torch.Tensor | _PreparedLinearInput, fuse_gate: bool) -> torch.Tensor:
         logits = self.linear_gate(hidden_states)[0]
         return logits if fuse_gate else logits.sigmoid()
 
@@ -1258,6 +1258,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
+        absorbed_query = None
+        gate_input = hidden_states
         quant_prolog = getattr(self, "_hy4_quant_prolog", None)
         if (
             quant_prolog is not None
@@ -1265,12 +1267,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and hidden_states.dtype == torch.bfloat16
             and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
         ):
-            from .quant_mla_prolog import project
+            from .quant_mla_prolog import can_share_gate_input, project
 
-            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
+            q, kv, activation, scales = project(self, hidden_states)
+            q_nope, q_pe = q.split((self.latent_dim, self.rope_dim), dim=-1)
+            kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), dim=-1)
+            absorbed_query = q
+            if can_share_gate_input(self.linear_gate):
+                gate_input = PreparedLinearInput(activation, scales, hidden_states.dtype)
             q_c = None
             logger.info_once("HY4 quant prolog active")
-            q = q_nope
         else:
             q_a = None
             kv = None
@@ -1312,7 +1318,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        out = (
+            hidden_states.new_empty(out_shape)
+            if full_prefill or absorbed_query is not None
+            else hidden_states.new_zeros(out_shape)
+        )
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (
@@ -1329,17 +1339,30 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             )
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
-                hidden_states.record_stream(gate_stream)
-                gate = self._project_output_gate(hidden_states, fuse_gate)
+                if isinstance(gate_input, _PreparedLinearInput):
+                    gate_input.quantized.record_stream(gate_stream)
+                    gate_input.scale.record_stream(gate_stream)
+                else:
+                    gate_input.record_stream(gate_stream)
+                gate = self._project_output_gate(gate_input, fuse_gate)
 
         out = self._forward_paged(
-            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+            hidden_states,
+            q_c,
+            q_nope,
+            q_pe,
+            kv_c,
+            k_pe,
+            positions,
+            out,
+            reuse_prefill_output=full_prefill,
+            absorbed_query=absorbed_query,
         )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
             gate.record_stream(main_stream)
         else:
-            gate = self._project_output_gate(hidden_states, fuse_gate)
+            gate = self._project_output_gate(gate_input, fuse_gate)
 
         if fuse_gate:
             native_decode = self.native_decode_attention and is_decode_batch(meta)
@@ -1380,10 +1403,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         out,
         *,
         reuse_prefill_output=False,
+        absorbed_query=None,
     ):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
-            return out
+            return out.zero_() if absorbed_query is not None else out
         wait_for_kv_layer_from_connector(self.layer_name)
         output = FlashAttentionImpl.forward_paged(
             self,
@@ -1397,6 +1421,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             positions,
             out,
             reuse_prefill_output=reuse_prefill_output,
+            absorbed_query=absorbed_query,
         )
         # The single packed tensor includes IndexPool and position state.
         maybe_save_kv_layer_to_connector(self.layer_name, [self.kv_cache])

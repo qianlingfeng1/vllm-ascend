@@ -18,6 +18,27 @@ ACL_FORMAT_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
 
 
+def _mx_scheme(projection):
+    scheme = getattr(projection.quant_method, "quant_method", None)
+    if isinstance(scheme, AscendFp8BlockLinearMethod) and scheme.use_mxfp8:
+        return scheme.mxfp8_method
+    return scheme
+
+
+def can_share_gate_input(gate):
+    """The gate must consume the same unpadded MXFP8 groups as the prolog."""
+    scheme = _mx_scheme(gate)
+    return (
+        isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
+        and scheme.group_size == MXFP8_GROUP_SIZE
+        and scheme.dynamic_mx_quant_scale_alg == 0
+        and not any(getattr(gate, "mxfp8_tp_padding", (0, 0)))
+        and getattr(gate, "custom_op", None) is None
+        and not gate._forward_pre_hooks
+        and not gate._forward_hooks
+    )
+
+
 def prepare(layer, previous=None):
     """Pack the verified A5 SWA layout only. Keep captured addresses on reload."""
     try:
@@ -30,11 +51,7 @@ def prepare(layer, previous=None):
         return None
     projections = (layer.q_a_proj, layer.q_b_proj, layer.kv_a_proj_with_mqa)
 
-    def scheme(p):
-        s = getattr(p.quant_method, "quant_method", None)
-        return s.mxfp8_method if isinstance(s, AscendFp8BlockLinearMethod) and s.use_mxfp8 else s
-
-    schemes = tuple(scheme(p) for p in projections)
+    schemes = tuple(_mx_scheme(p) for p in projections)
     if not all(isinstance(s, AscendW8A8MXFP8DynamicLinearMethod) and s.group_size == MXFP8_GROUP_SIZE for s in schemes):
         logger.info_once("HYV4 Prolog retains native projections for a non-MXFP8 layer.")
         return None
@@ -97,4 +114,4 @@ def project(layer, hidden):
         norm_eps=state["eps"],
     )
     kv = state["cache"].reshape(-1, 576)[:n]
-    return q[:, :, :512], q[:, :, 512:], kv[:, :512], kv[:, 512:]
+    return q, kv, x, scale

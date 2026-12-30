@@ -198,13 +198,25 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod
     def forward_paged(
-        layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
+        layer,
+        meta,
+        hidden,
+        q_c,
+        q_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        positions,
+        out,
+        *,
+        reuse_prefill_output=False,
+        absorbed_query=None,
     ):
         cache = layer.kv_cache.view(-1, layer.cache_width)
         block_size = layer.kv_cache.shape[2]
         num_tokens = meta.query_start_loc[-1]
         if not num_tokens:
-            return out
+            return out.zero_() if absorbed_query is not None else out
         snapshot = layer.topk_snapshot
         if snapshot is not None:
             snapshot[:num_tokens].fill_(-1)
@@ -266,10 +278,28 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     return value
                 out[:num_tokens].copy_(value)
                 return out
-        query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        if absorbed_query is not None:
+            # The prolog owns a fresh query. Only its rotary tail changed.
+            query = absorbed_query[:num_tokens]
+            query[..., layer.latent_dim :].copy_(q_pe[:num_tokens])
+            wv = layer._decode_value_projection
+        else:
+            query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if full_graph:
-            _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
-            return out
+            value = _forward_decode_graph(
+                layer,
+                meta,
+                cache,
+                block_size,
+                hidden,
+                q_c,
+                positions,
+                query,
+                wv,
+                out,
+                reuse_output=absorbed_query is not None,
+            )
+            return out if value is None else value
 
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
@@ -1097,7 +1127,9 @@ def _attend_decode_request(
     out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
 
-def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
+def _forward_decode_graph(
+    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False
+):
     seq_lens = meta.decode_seq_lens
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
@@ -1109,15 +1141,21 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and meta.block_table.dtype == torch.int32
         and layer.topk_snapshot is None
     ):
-        from .flashmla import attend_window, window_plan
+        from .flashmla import attend_window, project_window, window_plan
 
         plan = window_plan(layer, meta, num_tokens, query.device)
         context = attend_window(layer, meta, query, plan=plan)
-        value = _head_bmm(context, wv)
-        out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-        out[:num_tokens].masked_fill_(plan.write_slots[:, None] < 0, 0)
+        value = project_window(context, wv).reshape_as(out[:num_tokens])
         logger.info_once("HYV4 Flash uses public FlashMLA BAND attention with a persistent decode cache.")
+        if reuse_output and num_tokens == out.shape[0]:
+            return value.masked_fill_(plan.write_slots[:, None] < 0, 0)
+        out[:num_tokens].copy_(value)
+        out[:num_tokens].masked_fill_(plan.write_slots[:, None] < 0, 0)
+        if reuse_output:
+            out[num_tokens:].zero_()
         return
+    if reuse_output:
+        out.zero_()
     geometry = {}
     if layer.use_pd_decode:
         # Cache only read-only tensors within this forward and stream.

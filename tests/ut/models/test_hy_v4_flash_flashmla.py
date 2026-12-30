@@ -482,3 +482,75 @@ class TestHY4FlashMLA(unittest.TestCase):
         self.assertEqual(output[6:].count_nonzero(), 0)
         self.assertEqual(self.public.attention_op.call_count, 1)
         self.assertNotIn("hy4_decode_geometry", self.forward.additional_kwargs)
+
+        direct = torch.full_like(output, float("nan"))
+        result = forward(layer, meta, layer.kv_cache, 64, None, None, None, query, weights, direct, reuse_output=True)
+        self.assertTrue(torch.equal(result, output))
+        self.assertTrue(torch.isnan(direct).all())
+
+        padded = torch.full((16, 64), float("nan"), dtype=output.dtype)
+        forward(layer, meta, layer.kv_cache, 64, None, None, None, query, weights, padded, reuse_output=True)
+        self.assertTrue(torch.equal(padded[:12], output))
+        self.assertEqual(padded[12:].count_nonzero(), 0)
+
+    def test_absorbed_query_keeps_storage_and_updates_only_rotary_channels(self):
+        decode = Mock(return_value=torch.randn(6, 8))
+        backend = _class_methods(
+            "vllm_ascend/models/hy_v4_flash/attention_backend.py",
+            "FlashAttentionImpl",
+            object,
+            {"forward_paged"},
+            {"_forward_decode_graph": decode},
+        )
+        layer = SimpleNamespace(
+            kv_cache=torch.empty(1, 1, 64, 656),
+            cache_width=656,
+            topk_snapshot=None,
+            latent_dim=512,
+            _decode_value_projection=torch.randn(2, 512, 4),
+            _write_cache_rows=Mock(),
+        )
+        meta = self.metadata([610], 6, [0])
+        query = torch.randn(6, 2, 576)
+        rotated = torch.randn(6, 2, 64)
+        expected = torch.cat((query[..., :512], rotated), dim=-1)
+        out = backend.forward_paged(
+            layer,
+            meta,
+            None,
+            None,
+            query[..., :512],
+            rotated,
+            None,
+            None,
+            None,
+            torch.empty(6, 8),
+            absorbed_query=query,
+        )
+        self.assertIs(out, decode.return_value)
+        used = decode.call_args.args[7]
+        self.assertEqual(used.data_ptr(), query.data_ptr())
+        self.assertTrue(torch.equal(used, expected))
+        self.assertIs(decode.call_args.args[8], layer._decode_value_projection)
+
+    def test_gate_reuse_matches_prolog_quantization(self):
+        path = "vllm_ascend/models/hy_v4_flash/quant_mla_prolog.py"
+        scope = {
+            "AscendFp8BlockLinearMethod": Mock,
+            "AscendW8A8MXFP8DynamicLinearMethod": SimpleNamespace,
+            "MXFP8_GROUP_SIZE": 32,
+        }
+        _top_level_function(path, "_mx_scheme", scope)
+        can_share = _top_level_function(path, "can_share_gate_input", scope)
+        scheme = SimpleNamespace(group_size=32, dynamic_mx_quant_scale_alg=0)
+        gate = torch.nn.Module()
+        gate.quant_method = SimpleNamespace(quant_method=scheme)
+        self.assertTrue(can_share(gate))
+        scheme.dynamic_mx_quant_scale_alg = 1
+        self.assertFalse(can_share(gate))
+        scheme.dynamic_mx_quant_scale_alg = 0
+        gate.mxfp8_tp_padding = (0, 16)
+        self.assertFalse(can_share(gate))
+        gate.mxfp8_tp_padding = (0, 0)
+        gate.register_forward_pre_hook(lambda module, args: args)
+        self.assertFalse(can_share(gate))
