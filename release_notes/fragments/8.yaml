@@ -1,0 +1,9 @@
+pr: 8
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash now batches the BF16 vocabulary projection across DFly draft steps
+      when using a local TP1 vocabulary head. In a decode benchmark with virtual
+      prefill on four Ascend 950DT NPUs (DP4), this reduced mean inter-token
+      latency by 3.08% to 4.55% at 1, 4 and 16 concurrent requests per NPU
+      with 131,072 input tokens and 1,024 output tokens.
