@@ -10,14 +10,13 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
-import torch_npu
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.flashmla import FLASHMLA_BLOCK_SIZE, FLASHMLA_QK_DIM, FlashMLAConfig, FlashMLAImpl
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import copy_c8_rows_to_bf16, gather_compact_c8_packed_rows
-from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows, head_bmm
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 
 
@@ -233,21 +232,8 @@ def seed_cache(layer, cache, meta, block_size):
     write_packed_cache_rows(layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM), slots, rows.flatten(0, 1), None, None)
 
 
-def project_window(context, weight):
-    """Consume FlashMLA's head-major storage without materializing a token-major copy."""
-    heads = context.transpose(0, 1)
-    if (
-        heads.is_contiguous()
-        and heads.device.type == "npu"
-        and heads.dtype == weight.dtype == torch.bfloat16
-        and hasattr(torch_npu, "npu_transpose_batchmatmul")
-    ):
-        return torch_npu.npu_transpose_batchmatmul(heads, weight, perm_x1=(0, 1, 2), perm_y=(1, 0, 2))
-    return head_bmm(context, weight)
-
-
 def attend_window(layer, meta, query, *, plan=None):
-    """Invoke the public BAND adapter with the persistent request rings."""
+    """Return the BAND adapter output in its native [heads, tokens, latent] layout."""
     if plan is None:
         plan = window_plan(layer, meta, query.shape[0], query.device)
     if plan.schedule is None:
@@ -262,4 +248,4 @@ def attend_window(layer, meta, query, *, plan=None):
         metadata=plan.schedule,
         attn_mask=layer.flashmla_mask,
     )
-    return output.transpose(0, 1)
+    return output

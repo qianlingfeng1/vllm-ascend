@@ -8,7 +8,6 @@ import torch_npu
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.utils import enable_custom_op
 
 logger = init_logger_ascend(__name__)
 
@@ -17,27 +16,6 @@ PROLOG_TOKEN_CAPACITY = 1024
 PROLOG_PAGE_SIZE = 128
 ACL_FORMAT_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
-
-
-def _mx_scheme(projection):
-    scheme = getattr(projection.quant_method, "quant_method", None)
-    if isinstance(scheme, AscendFp8BlockLinearMethod) and scheme.use_mxfp8:
-        return scheme.mxfp8_method
-    return scheme
-
-
-def can_share_gate_input(gate):
-    """The gate must consume the same unpadded MXFP8 groups as the prolog."""
-    scheme = _mx_scheme(gate)
-    return (
-        isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
-        and scheme.group_size == MXFP8_GROUP_SIZE
-        and scheme.dynamic_mx_quant_scale_alg == 0
-        and not any(getattr(gate, "mxfp8_tp_padding", (0, 0)))
-        and getattr(gate, "custom_op", None) is None
-        and not gate._forward_pre_hooks
-        and not gate._forward_hooks
-    )
 
 
 def prepare(layer, previous=None):
@@ -52,7 +30,11 @@ def prepare(layer, previous=None):
         return None
     projections = (layer.q_a_proj, layer.q_b_proj, layer.kv_a_proj_with_mqa)
 
-    schemes = tuple(_mx_scheme(p) for p in projections)
+    def scheme(p):
+        s = getattr(p.quant_method, "quant_method", None)
+        return s.mxfp8_method if isinstance(s, AscendFp8BlockLinearMethod) and s.use_mxfp8 else s
+
+    schemes = tuple(scheme(p) for p in (*projections, layer.linear_gate))
     if not all(isinstance(s, AscendW8A8MXFP8DynamicLinearMethod) and s.group_size == MXFP8_GROUP_SIZE for s in schemes):
         logger.info_once("HYV4 Prolog retains native projections for a non-MXFP8 layer.")
         return None
@@ -78,23 +60,10 @@ def prepare(layer, previous=None):
         previous["gamma"].copy_(gamma)
         previous["gamma_k"].copy_(gamma_k)
         return previous
-    rope = layer.rotary_emb
-    channel_bits = None
-    if (
-        layer.decode_data_fusions
-        and getattr(rope, "mrope_interleaved", False)
-        and not rope.is_neox_style
-        and enable_custom_op()
-        and hasattr(torch.ops._C_ascend, "inplace_partial_rotary_mul")
-    ):
-        from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import mrope_channel_bits
-
-        channel_bits = mrope_channel_bits(rope.mrope_section)
     device = weights[0].device
     # This buffer holds only the current tokens. Persistent KV remains in the C8 pool.
     return dict(
         op=quant_mla_prolog,
-        channel_bits=channel_bits,
         weights=weights,
         scales=scales,
         gamma=gamma,
@@ -107,28 +76,11 @@ def prepare(layer, previous=None):
     )
 
 
-def rotate_inplace(layer, positions, query, kv):
-    """Rotate the fresh query and temporary KV buffer before the cache writes."""
-    bits = layer._hy4_quant_prolog["channel_bits"]
-    if bits is None or positions.shape != (3, query.shape[0]):
-        return False
-    cache = layer.rotary_emb._match_cos_sin_cache_dtype(query)
-    if not cache.is_contiguous() or cache.shape[-1] != layer.rope_dim:
-        return False
-
+def project(layer, hidden, positions):
+    """Return the complete rotated query, temporary KV and shared MXFP8 gate input."""
     from vllm_ascend.device.device_op import DeviceOperator
     from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import gather_mrope_factors
 
-    cos, sin = gather_mrope_factors(cache, positions, bits)
-    # The adaptor views each token as a separate batch with sequence length one.
-    shape = (query.shape[0], 1, 1, layer.rope_dim)
-    cos, sin = cos.view(shape), sin.view(shape)
-    for value in (query, kv):
-        DeviceOperator.apply_partial_rotary_inplace(value, cos, sin, start=layer.latent_dim, end=layer.kv_width)
-    return True
-
-
-def project(layer, hidden):
     state = layer._hy4_quant_prolog
     n = hidden.shape[0]
     x, scale = torch_npu.npu_dynamic_mx_quant(hidden.contiguous(), dst_type=torch.float8_e4m3fn, scale_alg=0)
@@ -149,4 +101,10 @@ def project(layer, hidden):
         norm_eps=state["eps"],
     )
     kv = state["cache"].reshape(-1, 576)[:n]
+    cache = layer.rotary_emb._match_cos_sin_cache_dtype(q)
+    cos, sin = gather_mrope_factors(cache, positions, layer._mrope_channel_bits)
+    # The partial rotary adaptor treats each token as a batch of length one.
+    cos, sin = cos.view(n, 1, 1, layer.rope_dim), sin.view(n, 1, 1, layer.rope_dim)
+    for value in (q, kv):
+        DeviceOperator.apply_partial_rotary_inplace(value, cos, sin, start=layer.latent_dim, end=layer.kv_width)
     return q, kv, x, scale
