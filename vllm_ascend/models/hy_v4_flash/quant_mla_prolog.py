@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fuse HY4 SWA decode projections and leave rotary and C8 writes to the normal path."""
+"""HY4 SWA decode projections and in-place rotary embedding."""
 
 import torch
 import torch_npu
@@ -8,6 +8,7 @@ import torch_npu
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.utils import enable_custom_op
 
 logger = init_logger_ascend(__name__)
 
@@ -77,10 +78,23 @@ def prepare(layer, previous=None):
         previous["gamma"].copy_(gamma)
         previous["gamma_k"].copy_(gamma_k)
         return previous
+    rope = layer.rotary_emb
+    channel_bits = None
+    if (
+        layer.decode_data_fusions
+        and getattr(rope, "mrope_interleaved", False)
+        and not rope.is_neox_style
+        and enable_custom_op()
+        and hasattr(torch.ops._C_ascend, "inplace_partial_rotary_mul")
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import mrope_channel_bits
+
+        channel_bits = mrope_channel_bits(rope.mrope_section)
     device = weights[0].device
     # This buffer holds only the current tokens. Persistent KV remains in the C8 pool.
     return dict(
         op=quant_mla_prolog,
+        channel_bits=channel_bits,
         weights=weights,
         scales=scales,
         gamma=gamma,
@@ -91,6 +105,27 @@ def prepare(layer, previous=None):
         ),
         eps=layer.q_a_layernorm.variance_epsilon,
     )
+
+
+def rotate_inplace(layer, positions, query, kv):
+    """Rotate the fresh query and temporary KV buffer before the cache writes."""
+    bits = layer._hy4_quant_prolog["channel_bits"]
+    if bits is None or positions.shape != (3, query.shape[0]):
+        return False
+    cache = layer.rotary_emb._match_cos_sin_cache_dtype(query)
+    if not cache.is_contiguous() or cache.shape[-1] != layer.rope_dim:
+        return False
+
+    from vllm_ascend.device.device_op import DeviceOperator
+    from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import gather_mrope_factors
+
+    cos, sin = gather_mrope_factors(cache, positions, bits)
+    # The adaptor views each token as a separate batch with sequence length one.
+    shape = (query.shape[0], 1, 1, layer.rope_dim)
+    cos, sin = cos.view(shape), sin.view(shape)
+    for value in (query, kv):
+        DeviceOperator.apply_partial_rotary_inplace(value, cos, sin, start=layer.latent_dim, end=layer.kv_width)
+    return True
 
 
 def project(layer, hidden):

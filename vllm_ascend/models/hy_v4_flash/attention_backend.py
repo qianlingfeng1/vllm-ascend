@@ -279,9 +279,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 out[:num_tokens].copy_(value)
                 return out
         if absorbed_query is not None:
-            # The prolog owns a fresh query. Only its rotary tail changed.
             query = absorbed_query[:num_tokens]
-            query[..., layer.latent_dim :].copy_(q_pe[:num_tokens])
             wv = layer._decode_value_projection
         else:
             query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])

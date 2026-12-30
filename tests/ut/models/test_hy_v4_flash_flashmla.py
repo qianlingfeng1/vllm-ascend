@@ -512,17 +512,43 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         meta = self.metadata([610], 6, [0])
         query = torch.randn(6, 2, 576)
-        rotated = torch.randn(6, 2, 64)
-        expected = torch.cat((query[..., :512], rotated), dim=-1)
+        kv = torch.randn(6, 576)
+        original_q, original_kv = query.clone(), kv.clone()
+        path = "vllm_ascend/models/hy_v4_flash/quant_mla_prolog.py"
+        rotate = _top_level_function(path, "rotate_inplace", {})
+        layer._hy4_quant_prolog = {"channel_bits": (2, 4)}
+        layer.rope_dim, layer.kv_width = 64, 576
+        cache = torch.randn(32, 64)
+        layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: cache)
+        positions = torch.arange(6).expand(3, -1)
+        factors = torch.arange(1, 7).view(1, 6, 1, 1).expand(1, 6, 1, 64).contiguous().float()
+        gather = Mock(return_value=(factors, -factors))
+        _module(self.patch, "vllm_ascend.ops.triton.hy_v4_flash.mrope_factors", gather_mrope_factors=gather)
+
+        def apply(value, cos, sin, *, start, end):
+            self.assertEqual(cos.shape, (6, 1, 1, 64))
+            self.assertTrue(torch.equal(sin, -cos))
+            value[..., start:end].add_(cos.view_as(value[..., start:end]) if value.ndim == 2 else cos[:, 0])
+
+        adaptor = SimpleNamespace(apply_partial_rotary_inplace=apply)
+        _module(self.patch, "vllm_ascend.device.device_op", DeviceOperator=adaptor)
+        self.assertFalse(rotate(layer, positions[0], query, kv))
+        gather.assert_not_called()
+        self.assertTrue(rotate(layer, positions, query, kv))
+        gather.assert_called_once_with(cache, positions, (2, 4))
+        expected = original_q.clone()
+        expected[..., 512:] += factors[0]
+        original_kv[..., 512:] += factors[0, :, 0]
+        self.assertTrue(torch.equal(kv, original_kv))
         out = backend.forward_paged(
             layer,
             meta,
             None,
             None,
             query[..., :512],
-            rotated,
-            None,
-            None,
+            query[..., 512:],
+            kv[..., :512],
+            kv[..., 512:],
             None,
             torch.empty(6, 8),
             absorbed_query=query,
